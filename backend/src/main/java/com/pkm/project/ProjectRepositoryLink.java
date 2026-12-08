@@ -47,6 +47,15 @@ public class ProjectRepositoryLink {
     @Column(name = "last_sync_message", length = 500)
     private String lastSyncMessage;
 
+    @Column(name = "last_synced_commit", length = 64)
+    private String lastSyncedCommit;
+
+    @Column(name = "last_checked_commit", length = 64)
+    private String lastCheckedCommit;
+
+    @Column(name = "last_drift_checked_at")
+    private Instant lastDriftCheckedAt;
+
     @Column(name = "added_at", nullable = false, updatable = false)
     private Instant addedAt = Instant.now();
 }

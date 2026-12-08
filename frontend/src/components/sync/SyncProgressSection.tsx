@@ -33,11 +33,12 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
   const [logsExpanded, setLogsExpanded] = useState(false)
   const [elapsed, setElapsed] = useState(0)
 
-  const isActive = status?.active ?? false
   const isQueued = status?.status === 'PENDING'
   const isFailed = status?.status === 'FAILED'
   const isCompleted = status?.status === 'COMPLETED'
-  const progress = isQueued ? 0 : Math.min(100, Math.max(0, status?.progress ?? 0))
+  const isActive = Boolean(status?.active && !isCompleted && !isFailed)
+  const rawProgress = status?.progress ?? (isCompleted ? 100 : isQueued ? 10 : isActive ? 20 : 0)
+  const progress = Math.min(100, Math.max(isQueued ? 10 : 0, rawProgress))
 
   useEffect(() => {
     if (!status?.startedAt) {
@@ -59,6 +60,12 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
 
   const getCurrentStageIndex = () => {
     if (isCompleted) return STAGES.length - 1
+    if (isQueued) return 0
+    const explicitStage = (status?.stage || '').trim().toLowerCase()
+    if (explicitStage) {
+      const matched = STAGES.findIndex((s) => s.label.toLowerCase() === explicitStage || s.key === explicitStage)
+      if (matched >= 0) return matched
+    }
     for (let i = STAGES.length - 1; i >= 0; i--) {
       if (progress >= STAGES[i].minProgress) return i
     }
@@ -66,6 +73,13 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
   }
 
   const currentStageIdx = getCurrentStageIndex()
+  const activeStageLabel = isCompleted
+    ? 'Completed'
+    : isQueued
+    ? 'Waiting for extraction worker'
+    : isFailed
+    ? `Failed during ${STAGES[currentStageIdx]?.label || 'extraction'}`
+    : status?.stage || STAGES[currentStageIdx]?.label || 'Extraction progress'
 
   return (
     <CardContainer>
@@ -73,11 +87,14 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
         <div className="flex items-center gap-3 min-w-0">
           <div className={cn(
             'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl shadow-xs transition-colors',
+            isQueued ? 'bg-amber-50 text-amber-600' :
             isActive ? 'bg-primary-light-indigo text-primary-indigo animate-pulse' :
             isCompleted ? 'bg-emerald-50 text-emerald-600' :
             isFailed ? 'bg-red-50 text-red-600' : 'bg-surface-border/50 text-text-muted'
           )}>
-            {isActive ? (
+            {isQueued ? (
+              <Clock size={20} className="text-amber-600" />
+            ) : isActive ? (
               <RefreshCw size={20} className="animate-spin text-primary-indigo" />
             ) : isCompleted ? (
               <CheckCircle2 size={22} className="text-emerald-600" />
@@ -90,20 +107,27 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm sm:text-base font-bold text-text-primary">
-                {isQueued ? 'Waiting to sync' : isActive ? 'Extracting repository knowledge' :
-                 isCompleted ? 'Repository sync complete' :
-                 isFailed ? 'Repository sync failed' : 'Repository sync'}
+                {isQueued ? 'Knowledge Synchronization Queued' :
+                 isActive ? 'Repository Knowledge Extraction in Progress' :
+                 isCompleted ? 'Knowledge Synchronization Completed' :
+                 isFailed ? 'Repository Extraction Failed' : 'Knowledge Synchronization'}
               </h3>
               <Badge variant={
+                isQueued ? 'warning' :
                 isActive ? 'primary' :
                 isCompleted ? 'success' :
                 isFailed ? 'danger' : 'default'
               }>
-                {isQueued ? 'Queued' : isActive ? 'Running' : isCompleted ? 'Complete' : isFailed ? 'Failed' : 'Idle'}
+                {isQueued ? 'QUEUED' : isActive ? 'RUNNING' : isCompleted ? 'COMPLETED' : isFailed ? 'FAILED' : 'IDLE'}
               </Badge>
             </div>
             <p className="text-xs text-text-muted mt-0.5 truncate">
-              {status?.statusMessage || (isActive ? 'Autonomous agents analyzing repository...' : 'Pipeline idle')}
+              {status?.statusMessage || (
+                isQueued ? 'Waiting in queue for extraction worker...' :
+                isActive ? 'Autonomous agents analyzing repository...' :
+                isCompleted ? 'Knowledge extraction and vector indexing complete' :
+                isFailed ? 'Synchronization stopped with an error' : 'Pipeline idle'
+              )}
             </p>
           </div>
         </div>
@@ -113,9 +137,9 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
             <Clock size={14} className="text-text-muted" />
             <span>{elapsed}s elapsed</span>
           </div>
-          {status?.itemsExtracted != null && status.itemsExtracted > 0 && (
+          {status?.itemsExtracted != null && (status.itemsExtracted > 0 || isCompleted) && (
             <div className="rounded-lg bg-surface-border/60 px-2.5 py-1 font-semibold text-text-primary">
-              {status.itemsExtracted} items extracted
+              {status.itemsExtracted} {status.itemsExtracted === 1 ? 'item' : 'items'} extracted
             </div>
           )}
           {isFailed && onRetry && (
@@ -134,21 +158,33 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
 
       <div className="py-4 space-y-2">
         <div className="flex items-center justify-between text-xs font-semibold">
-          <span className="text-text-secondary">{isQueued ? 'Waiting for an available worker' : status?.stage || 'Extraction progress'}</span>
-          {!isQueued && <span className="font-mono text-primary-indigo font-bold">{progress}%</span>}
+          <span className="text-text-secondary">{activeStageLabel}</span>
+          <span className={cn('font-mono font-bold', isFailed ? 'text-red-600' : 'text-primary-indigo')}>
+            {progress}%
+          </span>
         </div>
-        <div role="progressbar" aria-label="Repository extraction progress" aria-valuenow={isQueued ? undefined : progress} className="h-2.5 w-full overflow-hidden rounded-full bg-surface-border/70 relative">
-          {isQueued && <div className="h-full w-1/3 rounded-full bg-indigo-400 [animation:prism-request_1.5s_ease-in-out_infinite] motion-reduce:animate-none" />}
-          {!isQueued && (
+        <div
+          role="progressbar"
+          aria-label="Repository extraction progress"
+          aria-valuenow={progress}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="h-2.5 w-full overflow-hidden rounded-full bg-surface-border/70 relative"
+        >
           <motion.div
             className={cn(
               'h-full rounded-full transition-all duration-500',
-              isFailed ? 'bg-red-500' : 'bg-gradient-to-r from-primary-indigo via-indigo-600 to-purple-600'
+              isFailed
+                ? 'bg-red-500'
+                : 'bg-gradient-to-r from-primary-indigo via-indigo-600 to-purple-600',
+              (isQueued || isActive) && 'relative overflow-hidden'
             )}
             initial={{ width: 0 }}
             animate={{ width: `${progress}%` }}
             transition={{ duration: 0.5, ease: 'easeOut' }}
           />
+          {isQueued && (
+            <div className="pointer-events-none absolute inset-y-0 left-0 w-1/3 rounded-full bg-white/30 [animation:prism-request_1.5s_ease-in-out_infinite] motion-reduce:animate-none" />
           )}
         </div>
       </div>
@@ -174,7 +210,7 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
               <div className="flex items-center justify-between mb-2">
                 <span className={cn(
                   'flex h-6 w-6 items-center justify-center rounded-lg text-xs font-bold shrink-0',
-                  isCurrent ? 'bg-primary-indigo text-white animate-spin' :
+                  isCurrent ? 'bg-primary-indigo text-white' :
                   isPassed ? 'bg-emerald-600 text-white' :
                   isStageFailed ? 'bg-red-600 text-white' :
                   'bg-surface-border text-text-muted'
@@ -226,7 +262,7 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
         </div>
       )}
 
-      {status?.logs && (
+      {(status?.logs || isQueued || isActive || isFailed) && (
         <div className="border-t border-surface-border/70 pt-3">
           <button
             type="button"
@@ -252,7 +288,7 @@ export function SyncProgressSection({ status, onRetry, isRetrying = false }: Syn
                 className="mt-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-950 p-3.5 text-slate-100 shadow-inner"
               >
                 <pre className="max-h-56 overflow-y-auto overflow-x-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-300">
-                  {status.logs}
+                  {status?.logs || (isQueued ? 'Waiting for extraction worker to stream execution logs...' : 'Streaming execution telemetry...')}
                 </pre>
               </motion.div>
             )}

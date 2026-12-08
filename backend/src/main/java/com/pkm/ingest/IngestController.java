@@ -32,6 +32,12 @@ public class IngestController {
         return service.repositories(parse(status));
     }
 
+    /** Stored checkpoint, report, and knowledge metadata for incremental sync. */
+    @GetMapping("/repositories/{repositoryId}/context")
+    public RepositoryContext context(@PathVariable Long repositoryId) {
+        return service.getRepositoryContext(repositoryId);
+    }
+
     /** Short-lived GitHub token for a private repository of a connected organization. */
     @PostMapping("/repositories/{repositoryId}/github-token")
     public TokenResponse githubToken(@PathVariable Long repositoryId) {

@@ -60,7 +60,7 @@ public class FreshnessService {
         this.github = github;
     }
 
-    public void recordSyncBaseline(ProjectRepositoryLink repo, String optionalCommitSha) {
+    public String recordSyncBaseline(ProjectRepositoryLink repo, String optionalCommitSha) {
         String owner = repo.getRepoOwner();
         String name = repo.getRepoName();
         String installationId = repo.getProject().getOrganization().getGithubInstallationId();
@@ -76,39 +76,35 @@ public class FreshnessService {
             throw ApiException.badRequest("Cannot record sync baseline without a real GitHub commit SHA");
         }
 
-        Optional<RepositorySnapshot> prevOpt = snapshotRepository
-                .findFirstByRepositoryIdAndSyncStatusOrderByCreatedAtDesc(repo.getId(), "SYNCED");
+        String prevCheckpoint = resolveCheckedCheckpointCommit(repo);
+        Instant syncTimestamp = Instant.now();
 
         RepositorySnapshot snapshot = new RepositorySnapshot();
         snapshot.setRepository(repo);
         snapshot.setProject(repo.getProject());
         snapshot.setCommitSha(commitSha);
         snapshot.setSyncStatus("SYNCED");
-        snapshot.setCreatedAt(Instant.now());
+        snapshot.setCreatedAt(syncTimestamp);
         snapshotRepository.save(snapshot);
 
-        if (prevOpt.isPresent()) {
-            RepositorySnapshot prev = prevOpt.get();
-            if (!prev.getCommitSha().equals(commitSha) && !prev.getCommitSha().startsWith("baseline-") && !commitSha.startsWith("baseline-")) {
-                CompareResult cmp = github.compareCommits(owner, name, prev.getCommitSha(), commitSha, installationId);
-                for (FileChange fc : cmp.files()) {
-                    if (!changeRepository.existsByRepositoryIdAndToCommitAndFilePath(repo.getId(), commitSha, fc.filename())) {
-                        RepositoryChange change = new RepositoryChange();
-                        change.setRepository(repo);
-                        change.setProject(repo.getProject());
-                        change.setFromCommit(prev.getCommitSha());
-                        change.setToCommit(commitSha);
-                        change.setFilePath(fc.filename());
-                        change.setChangeType(fc.status() != null ? fc.status().toUpperCase() : "MODIFIED");
-                        change.setCommitMessage("Comparison between " + prev.getCommitSha().substring(0, Math.min(7, prev.getCommitSha().length())) + " and " + commitSha.substring(0, Math.min(7, commitSha.length())));
-                        change.setDetectedAt(Instant.now());
-                        changeRepository.save(change);
-                    }
-                }
+        repo.setLastSyncedCommit(commitSha);
+        repo.setLastCheckedCommit(commitSha);
+        repo.setLastDriftCheckedAt(syncTimestamp);
+        repoRepository.save(repo);
+
+        if (prevCheckpoint != null && !prevCheckpoint.equals(commitSha)
+                && !prevCheckpoint.startsWith("baseline-") && !commitSha.startsWith("baseline-")) {
+            CompareResult cmp = github.compareCommits(owner, name, prevCheckpoint, commitSha, installationId);
+            if (!"error".equalsIgnoreCase(cmp.status()) && !"unknown".equalsIgnoreCase(cmp.status())) {
+                saveCommitChanges(repo, repo.getProject(), prevCheckpoint, commitSha, cmp.files(),
+                        "Comparison between " + prevCheckpoint.substring(0, Math.min(7, prevCheckpoint.length()))
+                                + " and " + commitSha.substring(0, Math.min(7, commitSha.length())),
+                        null, syncTimestamp);
             }
         }
 
-        evaluateDriftForRepository(repo, commitSha);
+        markRepositoryKnowledgeVerifiedAtCheckpoint(repo, commitSha, syncTimestamp);
+        return commitSha;
     }
 
     public void evaluateDriftForRepository(ProjectRepositoryLink repo, String currentCommit) {
@@ -125,16 +121,21 @@ public class FreshnessService {
     }
 
     public void evaluateKnowledgeItem(KnowledgeItem item, List<RepositoryChange> changes, String currentCommit) {
-        KnowledgeFreshness freshness = freshnessRepository.findByKnowledgeItemId(item.getId())
-                .orElseGet(() -> {
-                    KnowledgeFreshness f = new KnowledgeFreshness();
-                    f.setKnowledgeItem(item);
-                    f.setProject(item.getProject());
-                    f.setRepository(item.getRepository());
-                    return f;
-                });
+        Optional<KnowledgeFreshness> existingOpt = freshnessRepository.findByKnowledgeItemId(item.getId());
+        KnowledgeFreshness existing = existingOpt.orElse(null);
+        KnowledgeFreshness freshness = existingOpt.orElseGet(() -> {
+            KnowledgeFreshness f = new KnowledgeFreshness();
+            f.setKnowledgeItem(item);
+            f.setProject(item.getProject());
+            f.setRepository(item.getRepository());
+            return f;
+        });
 
         freshness.setAgeStatus(deriveAgeStatus(item.getUpdatedAt()));
+
+        List<RepositoryChange> relevantChanges = (changes == null ? List.<RepositoryChange>of() : changes).stream()
+                .filter(change -> existing == null || isChangeAfterCheckpoint(change, existing))
+                .toList();
 
         List<String> affectedFiles = new ArrayList<>();
         List<KnowledgeChangeLink> newLinks = new ArrayList<>();
@@ -145,7 +146,7 @@ public class FreshnessService {
             String path = extractFilePath(ev);
             if (path != null && !path.isBlank()) {
                 hasFileEvidence = true;
-                for (RepositoryChange change : changes) {
+                for (RepositoryChange change : relevantChanges) {
                     if (isPathMatch(path, change.getFilePath())) {
                         affectedFiles.add(change.getFilePath());
                         if ("REMOVED".equalsIgnoreCase(change.getChangeType()) || "DELETED".equalsIgnoreCase(change.getChangeType())) {
@@ -167,9 +168,9 @@ public class FreshnessService {
             freshness.setReason("No file-level evidence found to track changes against repository commits.");
         } else if (!affectedFiles.isEmpty()) {
             freshness.setChangeStatus(hasDeletedFile ? "OUTDATED" : "POTENTIALLY_STALE");
-            freshness.setAffectedCommit(changes.isEmpty() ? null : changes.get(0).getToCommit());
+            freshness.setAffectedCommit(relevantChanges.isEmpty() ? null : relevantChanges.get(0).getToCommit());
             freshness.setChangedFiles(String.join(",", affectedFiles.stream().distinct().toList()));
-            freshness.setReason("Supporting source files have been modified in recent commits: "
+            freshness.setReason("Supporting source files have been modified after checkpoint: "
                     + String.join(", ", affectedFiles.stream().distinct().limit(3).toList()));
             freshness.setDetectedAt(Instant.now());
 
@@ -177,9 +178,11 @@ public class FreshnessService {
             linkRepository.saveAll(newLinks);
         } else {
             freshness.setChangeStatus("CURRENT");
-            freshness.setLastVerifiedCommit(currentCommit);
+            if (currentCommit != null && !currentCommit.isBlank()) {
+                freshness.setLastVerifiedCommit(currentCommit);
+            }
             freshness.setChangedFiles(null);
-            freshness.setReason("No changes detected in supporting source files since last extraction baseline.");
+            freshness.setReason("No changes detected in supporting source files since last checkpoint.");
             freshness.setLastVerifiedAt(Instant.now());
         }
 
@@ -262,50 +265,60 @@ public class FreshnessService {
             String installationId = project.getOrganization().getGithubInstallationId();
 
             CommitInfo head = github.getHeadCommit(owner, name, installationId);
-            if (head != null && head.sha() != null) {
-                Optional<RepositorySnapshot> latestSnapshot = snapshotRepository
-                        .findFirstByRepositoryIdAndSyncStatusOrderByCreatedAtDesc(repo.getId(), "SYNCED");
-
-                if (latestSnapshot.isPresent()) {
-                    String prevSha = latestSnapshot.get().getCommitSha();
-                    if (!prevSha.equals(head.sha())) {
-                        CompareResult cmp = github.compareCommits(owner, name, prevSha, head.sha(), installationId);
-                        for (FileChange fc : cmp.files()) {
-                            if (!changeRepository.existsByRepositoryIdAndToCommitAndFilePath(repo.getId(), head.sha(), fc.filename())) {
-                                RepositoryChange c = new RepositoryChange();
-                                c.setRepository(repo);
-                                c.setProject(project);
-                                c.setFromCommit(prevSha);
-                                c.setToCommit(head.sha());
-                                c.setFilePath(fc.filename());
-                                c.setChangeType(fc.status() != null ? fc.status().toUpperCase() : "MODIFIED");
-                                c.setCommitMessage(head.message());
-                                c.setAuthor(head.author());
-                                c.setDetectedAt(Instant.now());
-                                changeRepository.save(c);
-                            }
-                        }
-                        RepositorySnapshot newSnapshot = new RepositorySnapshot();
-                        newSnapshot.setRepository(repo);
-                        newSnapshot.setProject(project);
-                        newSnapshot.setCommitSha(head.sha());
-                        newSnapshot.setSyncStatus("SYNCED");
-                        newSnapshot.setCreatedAt(Instant.now());
-                        snapshotRepository.save(newSnapshot);
-                    }
-                } else {
-                    RepositorySnapshot newSnapshot = new RepositorySnapshot();
-                    newSnapshot.setRepository(repo);
-                    newSnapshot.setProject(project);
-                    newSnapshot.setCommitSha(head.sha());
-                    newSnapshot.setSyncStatus("SYNCED");
-                    newSnapshot.setCreatedAt(Instant.now());
-                    snapshotRepository.save(newSnapshot);
-                }
+            if (head == null || head.sha() == null || head.sha().isBlank()) {
+                String fallbackCommit = resolveCheckedCheckpointCommit(repo);
+                evaluateDriftForRepository(repo, fallbackCommit);
+                continue;
             }
 
-            String currentCommit = head != null ? head.sha() : null;
-            evaluateDriftForRepository(repo, currentCommit);
+            Instant checkTime = Instant.now();
+            String checkpointSha = resolveCheckedCheckpointCommit(repo);
+
+            if (checkpointSha == null) {
+                RepositorySnapshot initialSnapshot = new RepositorySnapshot();
+                initialSnapshot.setRepository(repo);
+                initialSnapshot.setProject(project);
+                initialSnapshot.setCommitSha(head.sha());
+                initialSnapshot.setSyncStatus("SYNCED");
+                initialSnapshot.setCreatedAt(checkTime);
+                snapshotRepository.save(initialSnapshot);
+
+                if (repo.getLastSyncedCommit() == null || repo.getLastSyncedCommit().isBlank()) {
+                    repo.setLastSyncedCommit(head.sha());
+                }
+                repo.setLastCheckedCommit(head.sha());
+                repo.setLastDriftCheckedAt(checkTime);
+                repoRepository.save(repo);
+                evaluateDriftForRepository(repo, head.sha());
+            } else if (checkpointSha.equals(head.sha())) {
+                // Checkpoint matches GitHub HEAD: skip compareCommits & repo fetching.
+                repo.setLastDriftCheckedAt(checkTime);
+                repoRepository.save(repo);
+                evaluateDriftForRepository(repo, head.sha());
+            } else {
+                CompareResult cmp = github.compareCommits(owner, name, checkpointSha, head.sha(), installationId);
+                if ("error".equalsIgnoreCase(cmp.status()) || "unknown".equalsIgnoreCase(cmp.status())) {
+                    log.warn("Skipping checkpoint advance for {}/{} because compare {}...{} failed with status {}",
+                            owner, name, checkpointSha, head.sha(), cmp.status());
+                    evaluateDriftForRepository(repo, checkpointSha);
+                    continue;
+                }
+
+                saveCommitChanges(repo, project, checkpointSha, head.sha(), cmp.files(), head.message(), head.author(), checkTime);
+
+                RepositorySnapshot checkpointSnapshot = new RepositorySnapshot();
+                checkpointSnapshot.setRepository(repo);
+                checkpointSnapshot.setProject(project);
+                checkpointSnapshot.setCommitSha(head.sha());
+                checkpointSnapshot.setSyncStatus("CHECKPOINT");
+                checkpointSnapshot.setCreatedAt(checkTime);
+                snapshotRepository.save(checkpointSnapshot);
+
+                repo.setLastCheckedCommit(head.sha());
+                repo.setLastDriftCheckedAt(checkTime);
+                repoRepository.save(repo);
+                evaluateDriftForRepository(repo, head.sha());
+            }
         }
 
         return calculateOverview(projectId);
@@ -325,10 +338,15 @@ public class FreshnessService {
                     return f;
                 });
 
+        String checkedCommit = item.getRepository() != null ? resolveCheckedCheckpointCommit(item.getRepository()) : null;
+        if (checkedCommit != null) {
+            freshness.setLastVerifiedCommit(checkedCommit);
+        }
         freshness.setChangeStatus("CURRENT");
         freshness.setRevalidationStatus("REVALIDATED");
         freshness.setReason("Revalidated by user verification against recent repository state.");
         freshness.setLastVerifiedAt(Instant.now());
+        freshness.setAffectedCommit(null);
         freshness.setChangedFiles(null);
         linkRepository.deleteByKnowledgeItemId(knowledgeId);
         freshnessRepository.save(freshness);
@@ -343,11 +361,118 @@ public class FreshnessService {
         long total = knowledgeRepository.countByProjectId(projectId);
         long unknown = Math.max(0L, total - current - stale - outdated);
 
+        List<ProjectRepositoryLink> repos = repoRepository.findByProjectIdOrderByAddedAtAsc(projectId);
         List<RepositorySnapshot> snaps = snapshotRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
-        Instant lastSync = snaps.isEmpty() ? null : snaps.get(0).getCreatedAt();
-        String lastSha = snaps.isEmpty() ? null : snaps.get(0).getCommitSha();
+        Optional<RepositorySnapshot> syncedSnap = snaps.stream()
+                .filter(s -> "SYNCED".equalsIgnoreCase(s.getSyncStatus()))
+                .findFirst();
 
-        return new FreshnessOverviewDto(projectId, current, stale, outdated, unknown, total, lastSync, lastSha);
+        Instant lastSync = syncedSnap.map(RepositorySnapshot::getCreatedAt)
+                .orElse(snaps.isEmpty() ? null : snaps.get(0).getCreatedAt());
+        String lastSha = repos.stream()
+                .map(ProjectRepositoryLink::getLastSyncedCommit)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(syncedSnap.map(RepositorySnapshot::getCommitSha)
+                        .orElse(snaps.isEmpty() ? null : snaps.get(0).getCommitSha()));
+
+        String lastCheckedCommit = repos.stream()
+                .map(ProjectRepositoryLink::getLastCheckedCommit)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(lastSha);
+        Instant lastCheckedAt = repos.stream()
+                .map(ProjectRepositoryLink::getLastDriftCheckedAt)
+                .filter(Objects::nonNull)
+                .max(Comparator.naturalOrder())
+                .orElse(lastSync);
+
+        return new FreshnessOverviewDto(projectId, current, stale, outdated, unknown, total,
+                lastSync, lastSha, lastCheckedCommit, lastCheckedAt);
+    }
+
+    private String resolveCheckedCheckpointCommit(ProjectRepositoryLink repo) {
+        if (repo.getLastCheckedCommit() != null && !repo.getLastCheckedCommit().isBlank()) {
+            return repo.getLastCheckedCommit();
+        }
+        if (repo.getLastSyncedCommit() != null && !repo.getLastSyncedCommit().isBlank()) {
+            return repo.getLastSyncedCommit();
+        }
+        return snapshotRepository.findFirstByRepositoryIdAndSyncStatusOrderByCreatedAtDesc(repo.getId(), "SYNCED")
+                .map(RepositorySnapshot::getCommitSha)
+                .filter(sha -> sha != null && !sha.isBlank())
+                .orElse(null);
+    }
+
+    private void saveCommitChanges(ProjectRepositoryLink repo, Project project, String fromSha, String toSha,
+                                   List<FileChange> files, String message, String author, Instant detectedAt) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        for (FileChange fc : files) {
+            if (fc.filename() == null || fc.filename().isBlank()) {
+                continue;
+            }
+            if (!changeRepository.existsByRepositoryIdAndToCommitAndFilePath(repo.getId(), toSha, fc.filename())) {
+                RepositoryChange c = new RepositoryChange();
+                c.setRepository(repo);
+                c.setProject(project);
+                c.setFromCommit(fromSha);
+                c.setToCommit(toSha);
+                c.setFilePath(fc.filename());
+                c.setChangeType(fc.status() != null ? fc.status().toUpperCase() : "MODIFIED");
+                c.setCommitMessage(message);
+                c.setAuthor(author);
+                c.setDetectedAt(detectedAt);
+                changeRepository.save(c);
+            }
+        }
+    }
+
+    private void markRepositoryKnowledgeVerifiedAtCheckpoint(ProjectRepositoryLink repo, String commitSha, Instant syncTimestamp) {
+        List<KnowledgeItem> items = knowledgeRepository.findAllWithEvidence(repo.getProject().getId()).stream()
+                .filter(k -> k.getRepository() != null && k.getRepository().getId().equals(repo.getId()))
+                .toList();
+        for (KnowledgeItem item : items) {
+            boolean hasFileEvidence = item.getEvidence().stream()
+                    .map(this::extractFilePath)
+                    .anyMatch(p -> p != null && !p.isBlank());
+            KnowledgeFreshness freshness = freshnessRepository.findByKnowledgeItemId(item.getId())
+                    .orElseGet(() -> {
+                        KnowledgeFreshness f = new KnowledgeFreshness();
+                        f.setKnowledgeItem(item);
+                        f.setProject(item.getProject());
+                        f.setRepository(item.getRepository());
+                        return f;
+                    });
+            freshness.setAgeStatus(deriveAgeStatus(item.getUpdatedAt()));
+            freshness.setLastVerifiedCommit(commitSha);
+            freshness.setLastVerifiedAt(syncTimestamp);
+            freshness.setAffectedCommit(null);
+            freshness.setChangedFiles(null);
+            freshness.setRevalidationStatus("NONE");
+            linkRepository.deleteByKnowledgeItemId(item.getId());
+            if (hasFileEvidence) {
+                freshness.setChangeStatus("CURRENT");
+                freshness.setReason("No changes detected in supporting source files since last sync checkpoint.");
+            } else {
+                freshness.setChangeStatus("UNKNOWN");
+                freshness.setReason("No file-level evidence found to track changes against repository commits.");
+            }
+            freshnessRepository.save(freshness);
+        }
+    }
+
+    private static boolean isChangeAfterCheckpoint(RepositoryChange change, KnowledgeFreshness existing) {
+        if (existing.getLastVerifiedCommit() != null && Objects.equals(change.getToCommit(), existing.getLastVerifiedCommit())) {
+            return false;
+        }
+        if (existing.getLastVerifiedAt() != null && change.getDetectedAt() != null
+                && (existing.getLastVerifiedCommit() != null || "REVALIDATED".equals(existing.getRevalidationStatus()))
+                && !change.getDetectedAt().isAfter(existing.getLastVerifiedAt())) {
+            return false;
+        }
+        return true;
     }
 
     private AffectedKnowledgeDto toAffectedDto(KnowledgeFreshness f) {

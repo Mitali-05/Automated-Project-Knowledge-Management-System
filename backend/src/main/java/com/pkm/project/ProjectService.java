@@ -110,6 +110,9 @@ public class ProjectService {
         for (GithubRepoRef ref : repos.values()) {
             linkRepository(project, ref, creator);
         }
+        if (!repos.isEmpty()) {
+            extractionBridgeService.triggerExtraction();
+        }
         for (User contributor : contributors) {
             addMember(project, contributor, ProjectMember.Role.contributor);
             activity.record(project, "MEMBER_ADDED", contributor.getName() + " joined as a contributor",
@@ -199,17 +202,9 @@ public class ProjectService {
                 r.setLastSyncMessage(null);
                 queued++;
 
-                ExtractionJob job = new ExtractionJob();
-                job.setProject(me.getProject());
-                job.setRepository(r);
-                job.setStatus("PENDING");
-                job.setProgress(10);
-                job.setStatusMessage("Queued for repository synchronization");
-                job.setLogs("STATUS: 10 | QUEUED | Repository queued for extraction (" + r.getRepoOwner() + "/" + r.getRepoName() + ")\n");
-                job.setTriggeredBy(me.getUser());
-                job.setStartedAt(Instant.now());
-                job.setItemsExtracted(0);
-                extractionJobRepository.save(job);
+                enqueueExtractionJob(me.getProject(), r, me.getUser(),
+                        "Queued for repository synchronization",
+                        "STATUS: 10 | QUEUED | Repository queued for extraction (" + r.getRepoOwner() + "/" + r.getRepoName() + ")\n");
             }
         }
         activity.record(me.getProject(), "SYNC_REQUESTED", "Knowledge sync requested", me.getUser().getName(), null);
@@ -222,23 +217,21 @@ public class ProjectService {
     public SyncStatusDto getSyncStatus(Long projectId, Long userId) {
         access.requireMember(projectId, userId);
         List<ExtractionJob> activeJobs = extractionJobRepository.findActiveJobs(projectId);
-        ExtractionJob job = null;
-        if (!activeJobs.isEmpty()) {
-            job = activeJobs.get(0);
-        } else {
-            job = extractionJobRepository.findFirstByProjectIdOrderByStartedAtDesc(projectId).orElse(null);
-        }
+        ExtractionJob job = !activeJobs.isEmpty()
+                ? activeJobs.get(0)
+                : extractionJobRepository.findFirstByProjectIdOrderByStartedAtDesc(projectId).orElse(null);
 
         if (job == null) {
-            return new SyncStatusDto(null, projectId, null, null, "IDLE", 0, "Idle", "No sync jobs found", null, null, null, 0, 0, null, null, false);
+            return synthesizeLegacyRepositoryStatus(projectId);
         }
 
         boolean active = "PENDING".equalsIgnoreCase(job.getStatus()) || "RUNNING".equalsIgnoreCase(job.getStatus());
         int elapsed = job.getDurationSeconds() != null ? job.getDurationSeconds()
-                : (int) java.time.Duration.between(job.getStartedAt(), job.getCompletedAt() != null ? job.getCompletedAt() : Instant.now()).toSeconds();
+                : (int) Math.max(0L, java.time.Duration.between(job.getStartedAt(),
+                        job.getCompletedAt() != null ? job.getCompletedAt() : Instant.now()).toSeconds());
 
         String repoName = job.getRepository() != null ? job.getRepository().getRepoOwner() + "/" + job.getRepository().getRepoName() : null;
-        String stage = resolveStage(job.getProgress(), job.getStatus());
+        String stage = resolveStage(job.getProgress(), job.getStatus(), job.getStage());
 
         return new SyncStatusDto(
                 job.getId(),
@@ -281,14 +274,67 @@ public class ProjectService {
                 .toList();
     }
 
-    private String resolveStage(int progress, String status) {
+    private SyncStatusDto synthesizeLegacyRepositoryStatus(Long projectId) {
+        List<ProjectRepositoryLink> repos = repoLinkRepository.findByProjectIdOrderByAddedAtAsc(projectId);
+        ProjectRepositoryLink activeOrFailed = repos.stream()
+                .filter(r -> r.getSyncStatus() == SyncStatus.SYNCING)
+                .findFirst()
+                .or(() -> repos.stream().filter(r -> r.getSyncStatus() == SyncStatus.PENDING).findFirst())
+                .or(() -> repos.stream().filter(r -> r.getSyncStatus() == SyncStatus.FAILED).findFirst())
+                .orElse(null);
+        if (activeOrFailed == null) {
+            return new SyncStatusDto(null, projectId, null, null, "IDLE", 0, "Idle", "No sync jobs found",
+                    null, null, null, 0, 0, null, null, false);
+        }
+        String repoName = activeOrFailed.getRepoOwner() + "/" + activeOrFailed.getRepoName();
+        Instant startedAt = activeOrFailed.getAddedAt() != null ? activeOrFailed.getAddedAt() : Instant.now();
+        int elapsed = (int) Math.max(0L, java.time.Duration.between(startedAt, Instant.now()).toSeconds());
+        return switch (activeOrFailed.getSyncStatus()) {
+            case PENDING -> new SyncStatusDto(null, projectId, activeOrFailed.getId(), repoName, "PENDING", 10,
+                    "Initialization",
+                    activeOrFailed.getLastSyncMessage() != null ? activeOrFailed.getLastSyncMessage() : "Queued for extraction worker",
+                    "STATUS: 10 | QUEUED | Waiting for extraction worker (" + repoName + ")\n",
+                    startedAt, null, elapsed, 0, null, null, true);
+            case SYNCING -> new SyncStatusDto(null, projectId, activeOrFailed.getId(), repoName, "RUNNING", 35,
+                    "Knowledge Extraction",
+                    activeOrFailed.getLastSyncMessage() != null ? activeOrFailed.getLastSyncMessage() : "Connecting and extracting repository knowledge...",
+                    "STATUS: 35 | RUNNING | Synchronization in progress for " + repoName + "\n",
+                    startedAt, null, elapsed, 0, null, null, true);
+            case FAILED -> new SyncStatusDto(null, projectId, activeOrFailed.getId(), repoName, "FAILED", 35,
+                    "Extraction Failed",
+                    activeOrFailed.getLastSyncMessage() != null ? activeOrFailed.getLastSyncMessage() : "Extraction failed",
+                    "FAILED: " + (activeOrFailed.getLastSyncMessage() != null ? activeOrFailed.getLastSyncMessage() : "Unknown failure") + "\n",
+                    startedAt, activeOrFailed.getLastSyncedAt(), elapsed, 0, null, activeOrFailed.getLastSyncMessage(), false);
+            case SYNCED -> new SyncStatusDto(null, projectId, activeOrFailed.getId(), repoName, "IDLE", 0,
+                    "Idle", "No sync jobs found", null, null, null, 0, 0, null, null, false);
+        };
+    }
+
+    private void enqueueExtractionJob(Project project, ProjectRepositoryLink repo, User actor,
+                                      String statusMessage, String logLine) {
+        ExtractionJob job = new ExtractionJob();
+        job.setProject(project);
+        job.setRepository(repo);
+        job.setStatus("PENDING");
+        job.setProgress(10);
+        job.setStage("Initialization");
+        job.setStatusMessage(statusMessage);
+        job.setLogs(logLine);
+        job.setTriggeredBy(actor);
+        job.setStartedAt(Instant.now());
+        job.setItemsExtracted(0);
+        extractionJobRepository.save(job);
+    }
+
+    private String resolveStage(int progress, String status, String explicitStage) {
         if ("FAILED".equalsIgnoreCase(status)) return "Extraction Failed";
-        if ("COMPLETED".equalsIgnoreCase(status) || progress >= 100) return "Completed";
-        if (progress < 20) return "Initializing Pipeline";
-        if (progress < 40) return "Connecting & Fetching Tree";
-        if (progress < 65) return "AI Knowledge Extraction";
-        if (progress < 85) return "Vector Embeddings & Ingestion";
-        return "Finalizing Blueprints";
+        if ("COMPLETED".equalsIgnoreCase(status) || progress >= 100) return "Finalization";
+        if (explicitStage != null && !explicitStage.isBlank()) return explicitStage;
+        if ("PENDING".equalsIgnoreCase(status) || progress < 20) return "Initialization";
+        if (progress < 35) return "GitHub Connection";
+        if (progress < 70) return "Knowledge Extraction";
+        if (progress < 85) return "Vector Indexing";
+        return "Drift & Freshness";
     }
 
     // ------------------------------------------------------------------ members
@@ -356,6 +402,9 @@ public class ProjectService {
         link.setRepoOwner(ref.owner());
         link.setRepoName(ref.name());
         link = repoLinkRepository.save(link);
+        enqueueExtractionJob(project, link, actor,
+                "Queued for initial repository synchronization",
+                "STATUS: 10 | QUEUED | Repository queued for initial extraction (" + ref.owner() + "/" + ref.name() + ")\n");
         activity.record(project, "REPOSITORY_ADDED", "Repository " + ref.owner() + "/" + ref.name() + " linked",
                 actor.getName(), link.getUrl());
         return link;

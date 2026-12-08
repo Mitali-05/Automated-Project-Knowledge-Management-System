@@ -16,6 +16,8 @@ public interface ExtractionJobRepository extends JpaRepository<ExtractionJob, Lo
 
     Optional<ExtractionJob> findFirstByRepositoryIdOrderByStartedAtDesc(Long repositoryId);
 
+    Optional<ExtractionJob> findFirstByRepositoryIdAndStatusInOrderByStartedAtDesc(Long repositoryId, Collection<String> statuses);
+
     List<ExtractionJob> findByProjectIdAndStatusInOrderByStartedAtDesc(Long projectId, Collection<String> statuses);
 
     @Query("SELECT j FROM ExtractionJob j WHERE j.project.id = :projectId AND j.status IN ('PENDING', 'RUNNING') ORDER BY j.startedAt DESC")

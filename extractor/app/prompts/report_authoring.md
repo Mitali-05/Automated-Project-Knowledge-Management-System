@@ -21,9 +21,11 @@ the output. Return one complete JSON object matching the appended schema.
   Prioritized paths are navigation hints, not verified facts.
 - Cite exact repository-relative paths including case, only after successful reads.
   A path existing in a tree is not an inspection of its contents.
-- Read enough files to follow the complete important workflow. Do not stop after a
-  fixed count if a helper or consumer still determines the claimed behaviour.
-  If a tool fails or the budget is exhausted, explicitly state the inspection limit.
+- Read enough files across each layer (entry points, API handlers, background workers,
+  models/migrations, auth, and deployment/config) to follow complete workflows and
+  cover all major modules. You may request multiple `get_file_contents` calls in one step.
+  Do not stop after reading only 2-4 files on a multi-module project if other subsystems remain
+  unread. If a tool fails or the budget is exhausted, explicitly state the inspection limit.
 
 ## 2. Build an evidence-based system model
 
@@ -65,9 +67,17 @@ Map evidence into the schema:
 - technical_debt_and_fragility: an array of plain STRINGS, never dictionaries.
   Each string: "[Priority] exact/path: observed mechanism. Consequence: ...
   Proposed: ... Acceptance check: ...". Prioritize consequences, not code style.
-- knowledge_items: distinct findings, exact evidence_ids, title <=8 words,
-  complete summary <=18 words, and substantive source-backed details including
-  failure paths and boundaries. Use sentence case, short paragraphs and an exact inspected source path per finding. Do not duplicate findings.
+- knowledge_items: produce thorough coverage across all inspected subsystems — normally
+  8-14 distinct findings for multi-module projects (or one per distinct component when tiny).
+  Do not collapse an entire backend or frontend into one summary item. Cover distinct
+  `knowledge_type` categories (`TECHNICAL_DECISION`, `MODULE_RESPONSIBILITY`,
+  `IMPLEMENTATION_DETAIL`, `CONFIGURATION`, `PROBLEM_RESOLUTION`, `DEPENDENCY`) across
+  routing/API endpoints, core domain/worker services, persistence & schema, authentication/security,
+  error/retry/fallback behavior, configuration/deployment, and external integrations.
+  Use exact inspected `evidence_ids`, title <=8 words, complete summary <=18 words, and
+  substantive source-backed details including failure paths and boundaries. Use sentence
+  case, short paragraphs and an exact inspected source path per finding. Never invent or
+  duplicate findings.
 - analytics_metrics: observed complexity with reasons, never certification.
   Count identified modules only. Confidence is an AI estimate, not accuracy.
 - NEVER generate source_metrics, inspected_files, jira_context or verification_report;
@@ -113,8 +123,11 @@ Primary sequence (developer_handover_guide.execution_sequence_chart):
 Technical views (technical_diagrams):
 - Title names the actual concern: search, storage handoff, parsing failure,
   authorization, or state transition, as supported by inspected source.
-- kind is `flowchart` or `sequence`. Use `flowchart TD` for decisions/states;
-  do NOT emit stateDiagram-v2, which the application contract does not accept.
+- kind is `flowchart` or `sequence`. Keep any top-down flowchart compact (at most
+  three vertical ranks); for sequential middleware/filter pipelines or 4+ step
+  decision chains, use left-to-right (`LR`) orientation instead of stacking tall
+  vertical chains that exceed the ~835 px slide height limit at 18 pt text.
+  Do NOT emit stateDiagram-v2, which the application contract does not accept.
 - Every view needs exact inspected evidence_ids.
 - Preserve actual failures, including misleading success when code swallows errors.
   Never draw a proposed fix as current implementation.
@@ -125,7 +138,10 @@ Mermaid syntax/readability:
 - Bare syntax only: no fences, init/config directives, styles, classes, HTML,
   emojis, click actions, theme overrides, absolute coordinates or custom fonts.
 - Quote punctuation in labels. Use ordinary ASCII punctuation and short labels.
-- Avoid wide chains, crossed edges, prose nodes and unlabeled arrows.
+- Avoid wide chains, crossed edges, prose nodes, tall vertical chains (>800 px
+  rendered height), and unlabeled arrows. Use concise 2-4 word node labels and
+  left-to-right (`LR`) flowcharts for linear pipelines so diagrams stay compact
+  both horizontally (<=2200 px) and vertically (<=800 px).
 - Each graph is fitted proportionally on A4 portrait and 16:9 slides. Do not shrink
   fonts, stretch/crop images, change page orientation or discard relationships to
   fit. Split concerns into complete focused views; retain details in explanation.

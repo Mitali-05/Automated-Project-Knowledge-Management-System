@@ -1,9 +1,11 @@
 from app.github.auth import GitHubRateLimitError
+from contextvars import ContextVar
 import json
 import logging
 import asyncio
-from typing import List, Tuple
+from typing import Callable, List, Optional, Tuple
 from app.core.models import KnowledgeItem, AgentExtractionResult
+from app.core.llm_client import is_transient_llm_error
 from mcp.client.session import ClientSession
 from app.prompts.agent_prompts import AGENT_SYSTEM_PROMPT
 from app.mcp.inspection_contract import inspection_deficits, UninspectedEvidenceError, prioritized_tree_paths
@@ -14,6 +16,47 @@ from app.core.comm_logger import (
 )
 
 logger = logging.getLogger(__name__)
+
+_progress_reporter: ContextVar[Optional[Callable[..., None]]] = ContextVar("_progress_reporter", default=None)
+
+
+def emit_agent_progress(progress: int, stage: str, message: str, log_line: Optional[str] = None) -> None:
+    reporter = _progress_reporter.get()
+    if reporter is None:
+        return
+    try:
+        reporter(progress, stage, message, log_line)
+    except Exception as exc:
+        logger.debug("Progress reporter skipped: %s", exc)
+
+
+async def _chat_completion_with_retry(llm_client, project_id: str, step_num: int, **kwargs):
+    for retry in range(5):
+        try:
+            return llm_client.client.chat.completions.create(**kwargs)
+        except Exception as e:
+            error_msg = str(e)
+            if is_transient_llm_error(e):
+                wait_time = 15 * (retry + 1)
+                logger.warning("Transient LLM error (attempt %d/5). Waiting %ss before retry: %s",
+                               retry + 1, wait_time, error_msg)
+                if project_id:
+                    log_llm1_error(project_id, step_num, error_msg, context=f"Transient retry {retry+1}")
+                emit_agent_progress(
+                    min(62, 35 + step_num * 2),
+                    "Knowledge Extraction",
+                    f"AI provider busy (retrying step {step_num} in {wait_time}s)...",
+                    f"WARN: Transient LLM response ({retry+1}/5); waiting {wait_time}s before retry",
+                )
+                await asyncio.sleep(wait_time)
+            else:
+                if project_id:
+                    log_llm1_error(project_id, step_num, error_msg, context="Fatal API error")
+                raise
+    logger.error("Failed to recover from transient LLM error after retries.")
+    if project_id:
+        log_llm1_error(project_id, step_num, "Exhausted all retries", context="Transient error exhaustion")
+    return None
 
 async def run_autonomous_extraction(
     owner: str, 
@@ -59,7 +102,7 @@ async def run_autonomous_extraction(
     system_prompt = AGENT_SYSTEM_PROMPT.replace("{owner}", owner).replace("{repo}", repo)
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"Please extract technical knowledge, architecture, and onboarding documentation from {owner}/{repo}.{tree_context}\n\nUse your 'get_file_contents' tool to read core files and inspect the code."}
+        {"role": "user", "content": f"Please extract technical knowledge, architecture, and onboarding documentation from {owner}/{repo}.{tree_context}\n\nUse your 'get_file_contents' tool (batching related files where helpful) to inspect entry points, API/route handlers, core services/workers, models/migrations, auth/security, and config files across the repository so your knowledge_items capture every key subsystem with verified evidence."}
     ]
     
     executed_tools = []
@@ -67,6 +110,12 @@ async def run_autonomous_extraction(
     inspected_sources = {}
     evidence_followups = 0
     permission_error = None
+    emit_agent_progress(
+        35,
+        "Knowledge Extraction",
+        f"AI agent analyzing {owner}/{repo} codebase...",
+        f"STATUS: 35 | EXTRACTING | Starting autonomous extraction for {owner}/{repo} ({len(file_tree or [])} tree entries)",
+    )
     
     for step in range(max_steps):
         logger.info(f"Agent step {step+1}/{max_steps}")
@@ -85,33 +134,16 @@ async def run_autonomous_extraction(
                 tools_count=len(openai_tools)
             )
         
-        # Retry loop for API rate limit errors
-        for retry in range(5):
-            try:
-                response = llm_client.client.chat.completions.create(
-                    model=llm_client.model,
-                    temperature=0.1,
-                    messages=messages,
-                    tools=openai_tools,
-                )
-                break
-            except Exception as e:
-                error_msg = str(e)
-                if any(k in error_msg.lower() for k in ["429", "503", "ratelimit", "quota", "unavailable"]):
-                    wait_time = 15 * (retry + 1)
-                    logger.warning(f"Rate limit hit. Waiting {wait_time} seconds before retry {retry+1}...")
-                    logger.warning(f"Google API Response: {error_msg}")
-                    if project_id:
-                        log_llm1_error(project_id, step + 1, error_msg, context=f"Rate limit retry {retry+1}")
-                    await asyncio.sleep(wait_time)
-                else:
-                    if project_id:
-                        log_llm1_error(project_id, step + 1, error_msg, context="Fatal API error")
-                    raise e
-        else:
-            logger.error("Failed to recover from rate limit after retries.")
-            if project_id:
-                log_llm1_error(project_id, step + 1, "Exhausted all retries", context="Rate limit exhaustion")
+        response = await _chat_completion_with_retry(
+            llm_client,
+            project_id,
+            step + 1,
+            model=llm_client.model,
+            temperature=0.1,
+            messages=messages,
+            tools=openai_tools,
+        )
+        if response is None:
             return None, executed_tools
         
         msg = response.choices[0].message
@@ -119,6 +151,15 @@ async def run_autonomous_extraction(
         if msg.tool_calls:
             # ── Log LLM1 response with tool calls ──
             tool_call_data = []
+            tool_names_summary = ", ".join(sorted({tc.function.name for tc in msg.tool_calls}))
+            pct = min(63, 36 + int(((step + 1) / max(1, min(max_steps, 12))) * 26))
+            emit_agent_progress(
+                pct,
+                "Knowledge Extraction",
+                f"Inspecting repository artifacts (step {step + 1}, {len(inspected_files)} files read)...",
+                f"STATUS: {pct} | AGENT_STEP | Step {step + 1}/{max_steps} tools=[{tool_names_summary}] inspected={len(inspected_files)}",
+            )
+
             for tc in msg.tool_calls:
                 tool_call_data.append({
                     "id": tc.id,
@@ -138,6 +179,15 @@ async def run_autonomous_extraction(
             
             messages.append(msg)
             
+            tool_names_summary = ", ".join(sorted({tc.function.name for tc in msg.tool_calls}))
+            pct = min(63, 36 + int(((step + 1) / max(1, min(max_steps, 12))) * 26))
+            emit_agent_progress(
+                pct,
+                "Knowledge Extraction",
+                f"Inspecting repository artifacts (step {step + 1}, {len(inspected_files)} files read)...",
+                f"STATUS: {pct} | AGENT_STEP | Step {step + 1}/{max_steps} tools=[{tool_names_summary}] inspected={len(inspected_files)}",
+            )
+
             for tc in msg.tool_calls:
                 tool_name = tc.function.name
                 tool_args = json.loads(tc.function.arguments)
@@ -204,6 +254,12 @@ async def run_autonomous_extraction(
                 messages.append({'role': 'user', 'content': 'Inspection is incomplete. ' + '\n'.join(deficits)})
                 continue
             logger.info("Agent finished exploration. Parsing JSON.")
+            emit_agent_progress(
+                64,
+                "Knowledge Extraction",
+                f"Validating synthesized report across {len(inspected_files)} inspected files...",
+                f"STATUS: 64 | VALIDATING | Parsing and verifying structured output ({len(inspected_files)} files inspected)",
+            )
             
             # ── Log final LLM1 response ──
             if project_id:
@@ -271,11 +327,16 @@ async def run_autonomous_extraction(
             tools_count=0
         )
     
-    response = llm_client.client.chat.completions.create(
+    response = await _chat_completion_with_retry(
+        llm_client,
+        project_id,
+        max_steps + 1,
         model=llm_client.model,
         temperature=0.1,
         messages=messages,
     )
+    if response is None:
+        raise RuntimeError("LLM provider remained unavailable during forced final extraction synthesis.")
     content = response.choices[0].message.content or ""
     
     # ── Log forced final response ──

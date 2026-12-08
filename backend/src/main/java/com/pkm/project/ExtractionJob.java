@@ -33,6 +33,12 @@ public class ExtractionJob {
     @Column(nullable = false)
     private int progress = 0;
 
+    @Column(length = 100)
+    private String stage;
+
+    @Column(name = "commit_sha", length = 64)
+    private String commitSha;
+
     @Column(name = "status_message", length = 500)
     private String statusMessage;
 

@@ -77,11 +77,39 @@ class PrismApi:
         r = self.http.get(f"{self.base}/api/ingest/repositories", params={"status": status}, timeout=HTTP_TIMEOUT)
         return self._check(r).json()
 
-    def set_status(self, repo_id: int, status: str, message: Optional[str] = None) -> None:
+    def set_status(
+        self,
+        repo_id: int,
+        status: str,
+        message: Optional[str] = None,
+        *,
+        progress: Optional[int] = None,
+        stage: Optional[str] = None,
+        log_line: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        items_extracted: Optional[int] = None,
+        trust_score: Optional[float] = None,
+    ) -> None:
         body: dict[str, Any] = {"status": status}
         if message:
             body["message"] = message[:490]
+        if progress is not None:
+            body["progress"] = max(0, min(100, int(progress)))
+        if stage:
+            body["stage"] = stage[:95]
+        if log_line:
+            body["logLine"] = log_line[:1950]
+        if commit_sha:
+            body["commitSha"] = commit_sha[:64]
+        if items_extracted is not None:
+            body["itemsExtracted"] = max(0, int(items_extracted))
+        if trust_score is not None:
+            body["trustScore"] = float(trust_score)
         self._check(self.http.post(f"{self.base}/api/ingest/repositories/{repo_id}/status", json=body, timeout=HTTP_TIMEOUT))
+
+    def context(self, repo_id: int) -> dict:
+        r = self.http.get(f"{self.base}/api/ingest/repositories/{repo_id}/context", timeout=HTTP_TIMEOUT)
+        return self._check(r).json()
 
     def github_token(self, repo_id: int) -> str:
         """Require the backend workspace installation token; never use global credentials."""
@@ -140,22 +168,332 @@ def to_ingest_items(result, owner: str, name: str) -> list[dict]:
     return items
 
 
+def _emit_telemetry(
+    api: PrismApi,
+    repo_id: int,
+    progress: int,
+    stage: str,
+    message: str,
+    log_line: Optional[str] = None,
+    commit_sha: Optional[str] = None,
+) -> None:
+    try:
+        api.set_status(
+            repo_id,
+            "SYNCING",
+            message,
+            progress=progress,
+            stage=stage,
+            log_line=log_line,
+            commit_sha=commit_sha,
+        )
+    except IngestResourceGone:
+        raise
+    except Exception as exc:
+        log.debug("Non-fatal telemetry update skipped for repo %s: %s", repo_id, exc)
+
+
+def _is_inspectable_path(path: str) -> bool:
+    from app.core.config import SKIP_PATH_FRAGMENTS, SOURCE_FILE_EXTENSIONS
+    clean = path.strip().replace("\\", "/").lstrip("/")
+    if not clean or any(frag in clean for frag in SKIP_PATH_FRAGMENTS):
+        return False
+    lower = clean.lower()
+    return lower.endswith(SOURCE_FILE_EXTENSIONS) or lower.endswith(("dockerfile", "makefile", "readme"))
+
+
+def _synthesize_incremental_knowledge(
+    owner: str,
+    name: str,
+    base_sha: str,
+    head_sha: str,
+    changed_files: list[dict],
+    removed_paths: list[str],
+    existing_items: list[dict],
+) -> dict:
+    from app.core.config import LLM1_API_KEY, LLM1_PROVIDER
+    from app.core.llm_client import LLMClient
+    llm = LLMClient(LLM1_PROVIDER, LLM1_API_KEY)
+    existing_brief = [
+        {
+            "title": item.get("title"),
+            "type": item.get("type"),
+            "module": item.get("module"),
+            "summary": (item.get("summary") or "")[:300],
+            "evidence_paths": item.get("evidencePaths") or [],
+        }
+        for item in existing_items[:30]
+    ]
+    system_prompt = (
+        "You are PRISM performing a checkpoint-based incremental architecture update.\n"
+        "Only analyze files changed after the stored checkpoint commit.\n"
+        "Respond with one valid JSON object matching:\n"
+        "{\n"
+        '  "updated_items": [\n'
+        "    {\n"
+        '      "title": "...",\n'
+        '      "knowledge_type": "TECHNICAL_DECISION|MODULE_RESPONSIBILITY|IMPLEMENTATION_DETAIL|CONFIGURATION|PROBLEM_RESOLUTION|DEPENDENCY",\n'
+        '      "summary": "...",\n'
+        '      "details": "...",\n'
+        '      "module": "...",\n'
+        '      "business_impact": "...",\n'
+        '      "confidence": 0.0,\n'
+        '      "evidence_ids": ["exact/changed/file/path"]\n'
+        "    }\n"
+        "  ],\n"
+        '  "change_summary": "..."\n'
+        "}\n"
+        "Every path in evidence_ids MUST come directly from the changed files supplied below."
+    )
+    user_payload = {
+        "repository": f"{owner}/{name}",
+        "checkpoint_commit": base_sha,
+        "head_commit": head_sha,
+        "removed_files": removed_paths,
+        "changed_files": [
+            {
+                "path": f["path"],
+                "status": f["status"],
+                "patch": (f.get("patch") or "")[:2500],
+                "content": (f.get("content") or "")[:6000],
+            }
+            for f in changed_files
+        ],
+        "existing_knowledge": existing_brief,
+    }
+    import json
+    return llm.extract_json(system_prompt=system_prompt, user_content=json.dumps(user_payload), temperature=0.1)
+
+
+def _try_incremental_sync(
+    api: PrismApi,
+    repo: dict,
+    token: Optional[str],
+    checkpoint_sha: str,
+) -> bool:
+    """Checks GitHub HEAD against checkpoint_sha; processes delta changes only when possible.
+
+    Returns True if the sync completed incrementally and reported SYNCED, or False if a full
+    repository extraction should run instead.
+    """
+    from app.github.auth import fetch_commit_compare, fetch_file_content, fetch_head_commit
+    from app.core.models import AgentExtractionResult, KnowledgeItem
+
+    repo_id, project_id = repo["repositoryId"], repo["projectId"]
+    owner, name = repo["owner"], repo["name"]
+    existing_count = int(repo.get("existingKnowledgeCount") or 0)
+
+    _emit_telemetry(
+        api, repo_id, 22, "GitHub Connection",
+        f"Checking repository HEAD against checkpoint {checkpoint_sha[:7]}...",
+        f"STATUS: 22 | CHECKPOINT_CHECK | Comparing {owner}/{name} against baseline {checkpoint_sha[:7]}",
+    )
+    head_info = fetch_head_commit(token, owner, name)
+    head_sha = (head_info or {}).get("sha")
+    if not isinstance(head_sha, str) or not head_sha.strip():
+        return False
+
+    if head_sha == checkpoint_sha:
+        _emit_telemetry(
+            api, repo_id, 90, "Drift & Freshness",
+            f"Repository matches checkpoint {head_sha[:7]}; 0 new commits found.",
+            f"STATUS: 90 | CHECKPOINT_MATCH | Zero new commits since {head_sha[:7]}; skipped full repo fetch.",
+            commit_sha=head_sha,
+        )
+        api.set_status(
+            repo_id,
+            "SYNCED",
+            f"Up to date at checkpoint {head_sha[:7]} (0 new commits)",
+            progress=100,
+            stage="Finalization",
+            log_line=f"STATUS: 100 | INCREMENTAL_SKIP | Verified baseline at {head_sha[:7]} without full re-extraction",
+            commit_sha=head_sha,
+            items_extracted=existing_count,
+        )
+        return True
+
+    cmp = fetch_commit_compare(token, owner, name, checkpoint_sha, head_sha)
+    cmp_status = (cmp.get("status") or "").lower()
+    raw_files = cmp.get("files") or []
+    if cmp_status in ("diverged", "unknown", "error") or len(raw_files) > 25:
+        _emit_telemetry(
+            api, repo_id, 26, "GitHub Connection",
+            f"Detected {len(raw_files)} changed files ({cmp_status}); running full repository extraction...",
+            f"STATUS: 26 | FULL_SYNC_REQUIRED | Compare {checkpoint_sha[:7]}..{head_sha[:7]} returned status={cmp_status} files={len(raw_files)}",
+            commit_sha=head_sha,
+        )
+        return False
+
+    removed_paths: list[str] = []
+    candidate_files: list[dict] = []
+    for f in raw_files:
+        path = (f.get("filename") or "").strip()
+        fstatus = (f.get("status") or "modified").lower()
+        if not path:
+            continue
+        if fstatus == "removed":
+            removed_paths.append(path)
+        elif _is_inspectable_path(path):
+            candidate_files.append({"path": path, "status": fstatus, "patch": f.get("patch") or ""})
+
+    if not candidate_files and not removed_paths:
+        _emit_telemetry(
+            api, repo_id, 90, "Drift & Freshness",
+            f"Only non-architectural assets changed after {checkpoint_sha[:7]}; advancing checkpoint.",
+            f"STATUS: 90 | DRIFT_VERIFIED | Checked {len(raw_files)} changed non-source files in {checkpoint_sha[:7]}..{head_sha[:7]}",
+            commit_sha=head_sha,
+        )
+        api.set_status(
+            repo_id,
+            "SYNCED",
+            f"Checkpoint updated to {head_sha[:7]} (no architectural source changes)",
+            progress=100,
+            stage="Finalization",
+            commit_sha=head_sha,
+            items_extracted=existing_count,
+        )
+        return True
+
+    _emit_telemetry(
+        api, repo_id, 38, "Knowledge Extraction",
+        f"Fetching {len(candidate_files)} modified files after checkpoint {checkpoint_sha[:7]}...",
+        f"STATUS: 38 | INCREMENTAL_FETCH | Fetching {len(candidate_files)} modified files ({len(removed_paths)} removed) in {checkpoint_sha[:7]}..{head_sha[:7]}",
+        commit_sha=head_sha,
+    )
+
+    fetched_files: list[dict] = []
+    for cf in candidate_files[:15]:
+        try:
+            content = fetch_file_content(token, owner, name, cf["path"], ref=head_sha)
+        except Exception:
+            content = ""
+        fetched_files.append({**cf, "content": content})
+
+    allowed_paths = {f["path"] for f in fetched_files}
+    ctx = api.context(repo_id)
+    saved_report = ctx.get("report")
+    if not isinstance(saved_report, dict):
+        return False
+
+    try:
+        result = AgentExtractionResult.model_validate(saved_report)
+    except Exception:
+        return False
+
+    if fetched_files:
+        _emit_telemetry(
+            api, repo_id, 52, "Knowledge Extraction",
+            f"Synthesizing knowledge updates for {len(fetched_files)} changed files...",
+            f"STATUS: 52 | INCREMENTAL_LLM | Running checkpoint delta synthesis on {', '.join(f['path'] for f in fetched_files[:5])}",
+            commit_sha=head_sha,
+        )
+        delta = _synthesize_incremental_knowledge(
+            owner, name, checkpoint_sha, head_sha,
+            fetched_files, removed_paths, ctx.get("existingKnowledge") or [],
+        )
+        raw_updates = delta.get("updated_items") or []
+    else:
+        raw_updates = []
+
+    valid_updates: list[KnowledgeItem] = []
+    for raw in raw_updates:
+        if not isinstance(raw, dict):
+            continue
+        ev = [p for p in (raw.get("evidence_ids") or []) if isinstance(p, str) and p in allowed_paths]
+        if not ev and fetched_files:
+            ev = [fetched_files[0]["path"]]
+        try:
+            item = KnowledgeItem(
+                title=str(raw.get("title") or "").strip()[:500],
+                knowledge_type=str(raw.get("knowledge_type") or "IMPLEMENTATION_DETAIL"),
+                summary=str(raw.get("summary") or "").strip(),
+                details=str(raw.get("details") or "").strip(),
+                module=raw.get("module") or "Core",
+                business_impact=str(raw.get("business_impact") or "").strip(),
+                confidence=float(raw.get("confidence")) if raw.get("confidence") is not None else 0.85,
+                evidence_ids=ev,
+            )
+            if item.title and item.summary:
+                valid_updates.append(item)
+        except Exception:
+            continue
+
+    if valid_updates:
+        _emit_telemetry(
+            api, repo_id, 72, "Vector Indexing",
+            f"Updating {len(valid_updates)} changed knowledge items and embeddings...",
+            f"STATUS: 72 | INCREMENTAL_INDEX | Upserting {len(valid_updates)} updated items from delta commits",
+            commit_sha=head_sha,
+        )
+        merged_by_key = {k.title.lower(): k for k in result.knowledge_items}
+        for item in valid_updates:
+            merged_by_key[item.title.lower()] = item
+        result.knowledge_items = list(merged_by_key.values())
+        result.inspected_files = sorted(set(result.inspected_files or []) | allowed_paths)
+
+        context_res = api.http.get(f"{api.base}/api/ingest/jira/context/{project_id}", timeout=HTTP_TIMEOUT)
+        result.jira_context = api._check(context_res).json()
+
+        from app.utils.exporter import generate_pdf_report
+        from app.utils.pptx_exporter import generate_pptx_deck
+        pdf = generate_pdf_report(result, owner, name)
+        deck = generate_pptx_deck(result, owner, name)
+
+        delta_wrapper = type("DeltaResult", (), {"knowledge_items": valid_updates})()
+        api.knowledge(project_id, repo_id, to_ingest_items(delta_wrapper, owner, name))
+        api.report(repo_id, result.model_dump(mode="json"))
+        api.report_file(repo_id, "pdf", pdf)
+        api.report_file(repo_id, "pptx", deck)
+
+    _emit_telemetry(
+        api, repo_id, 90, "Drift & Freshness",
+        f"Advancing drift baseline from {checkpoint_sha[:7]} to {head_sha[:7]}...",
+        f"STATUS: 90 | DRIFT_UPDATED | Checkpoint advanced {checkpoint_sha[:7]} -> {head_sha[:7]} ({len(valid_updates)} items updated)",
+        commit_sha=head_sha,
+    )
+    total_items = max(existing_count, len(result.knowledge_items))
+    api.set_status(
+        repo_id,
+        "SYNCED",
+        f"Incremental sync complete ({len(fetched_files)} changed files checked at {head_sha[:7]})",
+        progress=100,
+        stage="Finalization",
+        log_line=f"STATUS: 100 | INCREMENTAL_DONE | Synced delta changes at commit {head_sha[:7]}",
+        commit_sha=head_sha,
+        items_extracted=total_items,
+    )
+    return True
+
+
 def run_pipeline(repo: dict, token: str):
     """Runs the existing extraction pipeline. Returns (result, file_tree)."""
     from app.core.config import LLM1_API_KEY, LLM1_PROVIDER
     from app.core.llm_client import LLMClient
-    from app.github.auth import check_repo_access, fetch_repo_tree
-    from app.mcp.agent import run_autonomous_extraction
+    from app.github.auth import check_repo_access, fetch_head_commit, fetch_repo_tree
+    from app.mcp.agent import emit_agent_progress, run_autonomous_extraction
     from app.mcp.service import GitHubMCPClientService
 
     owner, name = repo["owner"], repo["name"]
     log_id = f"repo-{repo['repositoryId']}"
 
+    emit_agent_progress(24, "GitHub Connection", f"Fetching file tree for {owner}/{name}...",
+                        f"STATUS: 24 | GITHUB_TREE | Reading repository tree for {owner}/{name}")
     tree = fetch_repo_tree(token, owner, name)
     if not tree:
         ok, reason = check_repo_access(token, owner, name)
         if not ok:
             raise RuntimeError(reason)
+
+    head_sha: Optional[str] = None
+    try:
+        head_info = fetch_head_commit(token, owner, name)
+        if isinstance(head_info, dict) and isinstance(head_info.get("sha"), str):
+            head_sha = head_info["sha"]
+    except Exception as exc:
+        log.debug("Could not prefetch HEAD SHA during run_pipeline for %s/%s: %s", owner, name, exc)
+
+    emit_agent_progress(30, "GitHub Connection", f"Loaded {len(tree)} repository paths; starting AI agent...",
+                        f"STATUS: 30 | GITHUB_READY | Loaded {len(tree)} entries" + (f" (HEAD {head_sha[:7]})" if head_sha else ""))
 
     llm = LLMClient(LLM1_PROVIDER, LLM1_API_KEY)
 
@@ -174,11 +512,18 @@ def run_pipeline(repo: dict, token: str):
         raise RuntimeError("No architectural knowledge could be synthesized from this repository.")
     log.info("Agent finished (%d tool calls, %d knowledge items)", len(tools), len(result.knowledge_items))
 
+    emit_agent_progress(67, "Knowledge Extraction", "Verification agent auditing claims and grounding...",
+                        f"STATUS: 67 | VERIFICATION | Auditing {len(result.knowledge_items)} knowledge items against repository files")
     from app.core.verification_agent import VerificationAgent
     result.verification_report = VerificationAgent().audit_extraction(
         result, file_tree=tree, owner=owner, repo=name, project_id=log_id)
     if result.verification_report.verdict in ("AUDIT_FAILED", "REJECTED"):
         raise RuntimeError("Verification did not pass: " + result.verification_report.verdict)
+    if head_sha:
+        try:
+            setattr(result, "_head_commit_sha", head_sha)
+        except Exception:
+            pass
     return result, tree
 
 
@@ -193,13 +538,38 @@ def process(api: PrismApi, repo: dict) -> None:
         if repo.get("githubInstallationId"):
             token = api.github_token(repo_id)
             log.info("Using authorized workspace installation for %s", label)
+            _emit_telemetry(api, repo_id, 20, "GitHub Connection",
+                            f"Authorized workspace GitHub App installation for {label}",
+                            f"STATUS: 20 | GITHUB_AUTH | Obtained installation token for {label}")
         else:
             from app.mcp.public_session import PublicRepositorySession
             PublicRepositorySession(owner, name).verify_public()
             token = None
             log.info("Using confirmed public access for %s", label)
+            _emit_telemetry(api, repo_id, 20, "GitHub Connection",
+                            f"Confirmed public GitHub access for {label}",
+                            f"STATUS: 20 | GITHUB_AUTH | Verified public repository {label}")
 
-        result, _tree = run_pipeline(repo, token)
+        checkpoint_sha = repo.get("lastSyncedCommitSha")
+        has_report = bool(repo.get("hasReport"))
+        existing_count = int(repo.get("existingKnowledgeCount") or 0)
+        if isinstance(checkpoint_sha, str) and checkpoint_sha.strip() and has_report and existing_count > 0:
+            if _try_incremental_sync(api, repo, token, checkpoint_sha.strip()):
+                log.info("Done (incremental): %s", label)
+                return
+
+        from app.mcp.agent import _progress_reporter
+        token_ctx = _progress_reporter.set(
+            lambda pct, stage, msg, log_line=None: _emit_telemetry(api, repo_id, pct, stage, msg, log_line)
+        )
+        try:
+            result, _tree = run_pipeline(repo, token)
+        finally:
+            _progress_reporter.reset(token_ctx)
+
+        _emit_telemetry(api, repo_id, 70, "Vector Indexing",
+                        "Rendering architecture reports and slides...",
+                        f"STATUS: 70 | RENDER_EXPORTS | Generating PDF report and PPTX deck for {label}")
         context = api.http.get(f"{api.base}/api/ingest/jira/context/{project_id}", timeout=HTTP_TIMEOUT)
         result.jira_context = api._check(context).json()
 
@@ -208,12 +578,38 @@ def process(api: PrismApi, repo: dict) -> None:
         # Validate both exports before replacing any published content.
         pdf = generate_pdf_report(result, owner, name)
         deck = generate_pptx_deck(result, owner, name)
-        api.knowledge(project_id, repo_id, to_ingest_items(result, owner, name))
+        items = to_ingest_items(result, owner, name)
+        api.knowledge(project_id, repo_id, items)
+        _emit_telemetry(api, repo_id, 84, "Vector Indexing",
+                        f"Saved {len(items)} knowledge items and vector embeddings",
+                        f"STATUS: 84 | VECTORS_READY | Stored {len(items)} items and uploaded reports")
         api.report(repo_id, result.model_dump(mode="json"))
         api.report_file(repo_id, "pdf", pdf)
         api.report_file(repo_id, "pptx", deck)
 
-        api.set_status(repo_id, "SYNCED")
+        raw_sha = getattr(result, "_head_commit_sha", None)
+        head_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+        raw_vr = getattr(result, "verification_report", None)
+        raw_trust = getattr(raw_vr, "overall_trust_score", None) if raw_vr is not None else None
+        trust_score = float(raw_trust) if isinstance(raw_trust, (int, float)) else None
+
+        _emit_telemetry(api, repo_id, 92, "Drift & Freshness",
+                        "Recording baseline commit checkpoint and drift metadata...",
+                        f"STATUS: 92 | DRIFT_BASELINE | Recording commit baseline for {label}",
+                        commit_sha=head_sha)
+        if head_sha or trust_score is not None:
+            api.set_status(
+                repo_id,
+                "SYNCED",
+                "Knowledge extraction and vector indexing complete",
+                progress=100,
+                stage="Finalization",
+                commit_sha=head_sha,
+                items_extracted=len(items),
+                trust_score=trust_score,
+            )
+        else:
+            api.set_status(repo_id, "SYNCED")
         log.info("Done: %s", label)
     except IngestResourceGone as e:
         log.warning('Cancelled obsolete extraction target (repository %s, project %s): %s', repo_id, project_id, e)

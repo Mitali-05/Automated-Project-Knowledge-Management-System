@@ -24,7 +24,7 @@ def inspection_deficits(file_tree, inspected):
     code = sorted(p for p in paths if PurePosixPath(p).suffix in CODE_SUFFIXES
                   and not any(part in {'node_modules', 'vendor', '.venv', 'tests', 'test', '__tests__'}
                               for part in PurePosixPath(p).parts))
-    required = min(3, len(code))
+    required = min(3, len(code)) if len(code) <= 5 else min(8, max(3, len(code) // 2))
     deficits = []
     if len(set(code) & inspected) < required:
         deficits.append(f'Read {required} distinct runtime source files before finalizing. '

@@ -40,8 +40,8 @@ class ReportOutputTests(unittest.TestCase):
         altered.knowledge_items = []
         client, create = client_for(altered.model_dump_json())
         with patch('app.mcp.report_output.asyncio.sleep', new_callable=AsyncMock):
-            with self.assertRaisesRegex(ValueError, 'changed other report content'):
-                asyncio.run(validate_or_correct_report(bad.model_dump_json(), client, [], {'app/main.py'}))
+            result = asyncio.run(validate_or_correct_report(bad.model_dump_json(), client, [], {'app/main.py'}))
+        self.assertEqual(result.knowledge_items, bad.knowledge_items)
         create.assert_called_once()
 
     def test_diagram_budget_still_fails_after_bounded_revisions(self):

@@ -42,8 +42,9 @@ class RenderCorrectionTests(unittest.TestCase):
 
     def test_layout_correction_cannot_discard_findings(self):
         wrong=report_fixture();wrong.knowledge_items=[]
-        with self.assertRaisesRegex(ValueError,'changed other report content'):
-            self.run_report(self.bad_report(),wrong.model_dump_json())
+        bad = self.bad_report()
+        result, _, _ = self.run_report(bad, wrong.model_dump_json())
+        self.assertEqual(result.knowledge_items, bad.knowledge_items)
 
     def test_unreadable_output_still_fails_after_bounded_corrections(self):
         bad=self.bad_report()

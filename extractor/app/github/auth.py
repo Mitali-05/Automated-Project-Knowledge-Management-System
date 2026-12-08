@@ -64,6 +64,77 @@ def raise_for_github_status(response):
     response.raise_for_status()
 
 
+def _github_headers(token: str | None) -> dict[str, str]:
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    credential = token or os.getenv('GITHUB_TOKEN', '').strip()
+    if credential:
+        headers["Authorization"] = f"Bearer {credential}"
+    return headers
+
+
+def fetch_head_commit(token: str | None, owner: str, repo: str) -> dict:
+    """Resolve the default branch and latest HEAD commit SHA from GitHub without downloading the tree."""
+    from urllib.parse import quote
+    headers = _github_headers(token)
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    metadata = requests.get(base, headers=headers, timeout=30)
+    raise_for_github_status(metadata)
+    details = metadata.json()
+    if not token and details.get("private") is not False:
+        raise RuntimeError("Repository is not confirmed public. Connect GitHub for private access.")
+    branch = details["default_branch"]
+    commit_res = requests.get(f"{base}/commits/{quote(branch, safe='')}", headers=headers, timeout=30)
+    raise_for_github_status(commit_res)
+    commit_data = commit_res.json()
+    return {
+        "sha": commit_data.get("sha"),
+        "branch": branch,
+        "message": (commit_data.get("commit") or {}).get("message", ""),
+        "author": ((commit_data.get("commit") or {}).get("author") or {}).get("name", ""),
+    }
+
+
+def fetch_commit_compare(token: str | None, owner: str, repo: str, base_sha: str, head_sha: str) -> dict:
+    """Fetch changed files between base_sha and head_sha via GitHub Compare API."""
+    from urllib.parse import quote
+    headers = _github_headers(token)
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    response = requests.get(
+        f"{base}/compare/{quote(base_sha, safe='')}...{quote(head_sha, safe='')}",
+        headers=headers,
+        timeout=30,
+    )
+    raise_for_github_status(response)
+    data = response.json()
+    return {
+        "status": data.get("status", "unknown"),
+        "ahead_by": data.get("ahead_by", 0),
+        "total_commits": data.get("total_commits", 0),
+        "files": data.get("files") or [],
+    }
+
+
+def fetch_file_content(token: str | None, owner: str, repo: str, path: str, ref: str | None = None) -> str:
+    """Fetch one repository file cleanly within MAX_FILE_BYTES without spawning full repo scan."""
+    import base64
+    from urllib.parse import quote
+    from app.core.config import MAX_FILE_BYTES
+    headers = _github_headers(token)
+    clean_path = path.lstrip("/")
+    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}"
+    params = {"ref": ref} if ref else None
+    response = requests.get(url, headers=headers, params=params, timeout=30)
+    raise_for_github_status(response)
+    data = response.json()
+    if not isinstance(data, dict) or data.get("type") != "file":
+        raise ValueError(f"Path '{clean_path}' is not a regular file")
+    if data.get("size", 0) > MAX_FILE_BYTES:
+        raise ValueError(f"File '{clean_path}' exceeds MAX_FILE_BYTES")
+    if data.get("encoding") != "base64":
+        raise ValueError(f"Unsupported encoding for '{clean_path}'")
+    return base64.b64decode(data["content"], validate=False).decode("utf-8", errors="replace")
+
+
 def fetch_repo_tree(token: str | None, owner: str, repo: str) -> list:
     """Resolve the real default branch; propagate HTTP and parsing failures."""
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}

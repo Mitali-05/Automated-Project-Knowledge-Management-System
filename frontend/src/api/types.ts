@@ -77,6 +77,9 @@ export interface Repository {
   lastSyncedAt: string | null
   lastSyncMessage: string | null
   addedAt: string
+  lastSyncedCommit?: string | null
+  lastCheckedCommit?: string | null
+  lastDriftCheckedAt?: string | null
 }
 
 export interface Member {
@@ -292,6 +295,8 @@ export interface FreshnessOverview {
   totalCount: number
   lastSyncAt: string | null
   lastSnapshotCommit: string | null
+  lastCheckedCommit?: string | null
+  lastCheckedAt?: string | null
 }
 
 export interface AffectedKnowledge {

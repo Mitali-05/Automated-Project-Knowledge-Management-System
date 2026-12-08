@@ -13,8 +13,24 @@ public class FreshnessDtos {
             long unknownCount,
             long totalCount,
             Instant lastSyncAt,
-            String lastSnapshotCommit
-    ) {}
+            String lastSnapshotCommit,
+            String lastCheckedCommit,
+            Instant lastCheckedAt
+    ) {
+        public FreshnessOverviewDto(
+                Long projectId,
+                long currentCount,
+                long potentiallyStaleCount,
+                long outdatedCount,
+                long unknownCount,
+                long totalCount,
+                Instant lastSyncAt,
+                String lastSnapshotCommit
+        ) {
+            this(projectId, currentCount, potentiallyStaleCount, outdatedCount, unknownCount, totalCount,
+                    lastSyncAt, lastSnapshotCommit, null, null);
+        }
+    }
 
     public record AffectedKnowledgeDto(
             Long knowledgeId,

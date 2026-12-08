@@ -13,13 +13,49 @@ public final class IngestDtos {
     }
 
     public record PendingRepository(Long repositoryId, Long projectId, String projectName, String url,
-                                    String owner, String name, String syncStatus, String githubInstallationId) {
+                                    String owner, String name, String syncStatus, String githubInstallationId,
+                                    String lastSyncedCommitSha, Long existingKnowledgeCount, Boolean hasReport) {
+        public PendingRepository(Long repositoryId, Long projectId, String projectName, String url,
+                                 String owner, String name, String syncStatus, String githubInstallationId) {
+            this(repositoryId, projectId, projectName, url, owner, name, syncStatus, githubInstallationId, null, 0L, false);
+        }
     }
 
     public record StatusUpdate(
             @NotBlank(message = "status is required")
             @Pattern(regexp = "SYNCING|SYNCED|FAILED", message = "status must be SYNCING, SYNCED or FAILED") String status,
-            @Size(max = 500, message = "message is too long") String message) {
+            @Size(max = 500, message = "message is too long") String message,
+            @Min(0) @Max(100) Integer progress,
+            @Size(max = 100, message = "stage is too long") String stage,
+            @Size(max = 2000, message = "logLine is too long") String logLine,
+            @Size(max = 64, message = "commitSha is too long") String commitSha,
+            @Min(0) Integer itemsExtracted,
+            Double trustScore) {
+        public StatusUpdate(String status, String message) {
+            this(status, message, null, null, null, null, null, null);
+        }
+    }
+
+    public record KnowledgeContextItem(
+            String externalId,
+            String title,
+            String type,
+            String module,
+            String summary,
+            Double confidence,
+            List<String> evidencePaths) {
+    }
+
+    public record RepositoryContext(
+            Long repositoryId,
+            Long projectId,
+            String owner,
+            String name,
+            String lastSyncedCommitSha,
+            String lastCheckedCommitSha,
+            boolean hasReport,
+            com.fasterxml.jackson.databind.JsonNode report,
+            List<KnowledgeContextItem> existingKnowledge) {
     }
 
     public record TokenResponse(String token) {

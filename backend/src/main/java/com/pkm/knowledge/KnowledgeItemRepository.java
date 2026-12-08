@@ -21,6 +21,8 @@ public interface KnowledgeItemRepository extends JpaRepository<KnowledgeItem, Lo
 
     long countByProjectId(Long projectId);
 
+    long countByRepositoryId(Long repositoryId);
+
     void deleteByProjectId(Long projectId);
 
     @Query("select k from KnowledgeItem k join fetch k.project where k.project.id in :projectIds order by k.updatedAt desc")

@@ -165,7 +165,7 @@ class VerificationAgent:
                     "confidence": k.confidence,
                     "summary": k.summary, "details": k.details
                 }
-                for k in result.knowledge_items[:15]
+                for k in result.knowledge_items[:20]
             ],
             "file_tree_sample": sorted(list(all_tree_paths))[:150],
             "empirical_evidence_count": total_evidence_cited,

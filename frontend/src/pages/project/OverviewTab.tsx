@@ -4,6 +4,7 @@ import { motion } from 'framer-motion'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { activityApi, freshnessApi, projectApi } from '../../api/endpoints'
 import type { ExtractionSyncStatus, SyncHistoryItem } from '../../api/types'
+import { resolveEffectiveSyncStatus } from '../../lib/syncStatus'
 import { ActivityList } from '../../components/ActivityList'
 import { Badge } from '../../components/ui/Badge'
 import { Button } from '../../components/ui/Button'
@@ -46,10 +47,12 @@ export default function OverviewTab() {
 
   const normStatus = (s?: string | null) => (s ?? '').toUpperCase()
 
+  const hasActiveRepo = repositories.some((repo) => ['PENDING', 'QUEUED', 'SYNCING'].includes(normStatus(repo.syncStatus)))
   const isRunning = syncStatus?.status === 'RUNNING' || normStatus(project.syncStatus) === 'SYNCING' ||
     repositories.some((repo) => normStatus(repo.syncStatus) === 'SYNCING')
-  const isSyncActive = hasRepositories && (busy === 'sync' || isRunning || Boolean(syncStatus?.active) ||
-    repositories.some((repo) => ['PENDING', 'QUEUED'].includes(normStatus(repo.syncStatus))))
+  const isSyncActive = hasRepositories && (busy === 'sync' || isRunning || Boolean(syncStatus?.active) || hasActiveRepo)
+
+  const effectiveSyncStatus = resolveEffectiveSyncStatus(syncStatus, project, repositories, busy === 'sync')
 
   const loadSyncHistory = useCallback(async () => {
     try {
@@ -83,13 +86,17 @@ export default function OverviewTab() {
     }
   }, [])
 
+  const hasActiveRepoRef = useRef(hasActiveRepo)
+  hasActiveRepoRef.current = hasActiveRepo
+
   const startPolling = useCallback(() => {
     stopPolling()
     const generation = pollGenerationRef.current
     const poll = async () => {
       const current = await fetchSyncStatus()
       if (generation !== pollGenerationRef.current) return
-      if (current && !current.active) {
+      const stillActive = Boolean(current?.active) || hasActiveRepoRef.current
+      if (current && !stillActive) {
         stopPolling()
         reloadRecent()
         reloadFreshness()
@@ -108,7 +115,7 @@ export default function OverviewTab() {
     void (async () => {
       const initial = await fetchSyncStatus()
       if (cancelled) return
-      if (initial?.active) {
+      if (initial?.active || hasActiveRepoRef.current) {
         startPolling()
       }
     })()
@@ -118,6 +125,13 @@ export default function OverviewTab() {
       stopPolling()
     }
   }, [project.id, fetchSyncStatus, startPolling, stopPolling, loadSyncHistory])
+
+  useEffect(() => {
+    if (isSyncActive && pollTimerRef.current === null) {
+      void fetchSyncStatus()
+      startPolling()
+    }
+  }, [isSyncActive, fetchSyncStatus, startPolling])
 
   const runSync = async () => {
     if (!hasRepositories || isSyncActive) return
@@ -143,8 +157,19 @@ export default function OverviewTab() {
     setBusy('recheck')
     setMsg(null)
     try {
+      const prevChecked = fData?.lastCheckedCommit || fData?.lastSnapshotCommit
       const fresh = await freshnessApi.recheck(project.id)
-      setMsg({ ok: true, text: 'Repository drift rechecked against latest commit tree.' })
+      const currentChecked = fresh.lastCheckedCommit || fresh.lastSnapshotCommit
+      const shortSha = currentChecked ? currentChecked.substring(0, 7) : null
+      const noNewCommits = Boolean(prevChecked && currentChecked && prevChecked === currentChecked)
+      setMsg({
+        ok: true,
+        text: noNewCommits && shortSha
+          ? `No new commits since checkpoint ${shortSha}. Checked repository freshness without full re-fetch.`
+          : shortSha
+          ? `Checked commits after baseline through ${shortSha} and updated knowledge freshness.`
+          : 'Repository drift rechecked against latest commit checkpoint.',
+      })
       freshness.updateData(fresh)
       reloadFreshness()
       reload()
@@ -221,9 +246,9 @@ export default function OverviewTab() {
       {!hasRepositories && <Alert tone="info">No repositories linked. {project.role === 'owner'
         ? <Link to={`/app/projects/${project.id}/settings#repositories`} className="font-medium underline">Add a repository</Link>
         : 'Ask a project owner to add one.'}</Alert>}
-      {hasRepositories && syncStatus && syncStatus.status !== 'IDLE' && (
+      {hasRepositories && effectiveSyncStatus && effectiveSyncStatus.status !== 'IDLE' && (
         <SyncProgressSection
-          status={syncStatus}
+          status={effectiveSyncStatus}
           onRetry={canSync && hasRepositories && !isSyncActive ? () => void runSync() : undefined}
           isRetrying={busy === 'sync'}
         />
@@ -258,9 +283,16 @@ export default function OverviewTab() {
             </p>
           </div>
           {fData?.lastSnapshotCommit ? (
-            <span className="font-mono text-xs rounded-md bg-surface-border/60 px-2 py-1 text-text-secondary shrink-0 self-start">
-              Baseline: {fData.lastSnapshotCommit.substring(0, 7)}
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0 self-start">
+              <span className="font-mono text-xs rounded-md bg-surface-border/60 px-2 py-1 text-text-secondary">
+                Baseline: {fData.lastSnapshotCommit.substring(0, 7)}
+              </span>
+              {fData.lastCheckedCommit && fData.lastCheckedCommit !== fData.lastSnapshotCommit && (
+                <span className="font-mono text-xs rounded-md bg-indigo-50 border border-indigo-100 px-2 py-1 text-primary-indigo">
+                  Checked: {fData.lastCheckedCommit.substring(0, 7)}
+                </span>
+              )}
+            </div>
           ) : freshness.loading ? (
             <Skeleton className="h-6 w-24 rounded-md shrink-0" />
           ) : null}

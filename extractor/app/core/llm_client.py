@@ -2,9 +2,11 @@
 Central LLM Client abstraction supporting OpenAI-compatible providers (Gemini, Groq, OpenAI)
 and AWS Bedrock (Claude 3.5 Sonnet, Nova, Llama 3.1) for verification.
 """
+import asyncio
 import os
 import json
 import re
+import time
 from openai import OpenAI
 from app.core.config import (
     LLM_PROVIDERS, DEFAULT_PROVIDER, 
@@ -40,6 +42,48 @@ def parse_json_object(raw, provider: str) -> dict:
     if not isinstance(data, dict):
         raise LLMOutputError(f'{provider} returned JSON that is not an object', raw)
     return data
+
+
+_TRANSIENT_MARKERS = (
+    '429', '503', 'unavailable', 'rate limit', 'ratelimit', 'quota',
+    'resource exhausted', 'resource_exhausted', 'overloaded', 'high demand',
+    'try again later', 'service unavailable', 'timed out', 'timeout',
+)
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    if isinstance(exc, (LLMOutputError, ValueError, TypeError)):
+        return False
+    text = str(exc).lower()
+    if any(code in text for code in ('invalid_api_key', 'unauthorized', '401 ', '403 ')):
+        return False
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def call_sync_with_retry(fn, max_retries: int = 4, base_delay: float = 8.0, on_retry=None):
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not is_transient_llm_error(exc):
+                raise
+            delay = min(45.0, base_delay * (attempt + 1))
+            if on_retry is not None:
+                on_retry(attempt + 1, max_retries, delay, exc)
+            time.sleep(delay)
+
+
+async def call_async_with_retry(fn, max_retries: int = 4, base_delay: float = 10.0, on_retry=None):
+    for attempt in range(max_retries + 1):
+        try:
+            return await asyncio.to_thread(fn)
+        except Exception as exc:
+            if attempt >= max_retries or not is_transient_llm_error(exc):
+                raise
+            delay = min(45.0, base_delay * (attempt + 1))
+            if on_retry is not None:
+                on_retry(attempt + 1, max_retries, delay, exc)
+            await asyncio.sleep(delay)
 
 
 class LLMClient:
@@ -87,13 +131,17 @@ class LLMClient:
             if not self.bedrock_client:
                 raise LLMError("AWS Bedrock client is not configured. Check AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION in .env.")
             try:
-                response = self.bedrock_client.converse(
-                    modelId=self.model,
-                    messages=[
-                        {"role": "user", "content": [{"text": user_content}]}
-                    ],
-                    system=[{"text": system_prompt + "\n\nCRITICAL: Respond ONLY with a valid JSON object. Do not wrap in markdown or conversational commentary."}],
-                    inferenceConfig={"temperature": temperature, "maxTokens": 4096}
+                response = call_sync_with_retry(
+                    lambda: self.bedrock_client.converse(
+                        modelId=self.model,
+                        messages=[
+                            {"role": "user", "content": [{"text": user_content}]}
+                        ],
+                        system=[{"text": system_prompt + "\n\nCRITICAL: Respond ONLY with a valid JSON object. Do not wrap in markdown or conversational commentary."}],
+                        inferenceConfig={"temperature": temperature, "maxTokens": 4096}
+                    ),
+                    max_retries=3,
+                    base_delay=5.0,
                 )
                 output_msg = response["output"]["message"]["content"][0]["text"].strip()
                 # Clean possible code fence tags
@@ -105,14 +153,18 @@ class LLMClient:
 
         # Standard OpenAI / Gemini branch
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                temperature=temperature,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
+            response = call_sync_with_retry(
+                lambda: self.client.chat.completions.create(
+                    model=self.model,
+                    temperature=temperature,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                ),
+                max_retries=4,
+                base_delay=8.0,
             )
         except Exception as e:
             raise LLMError(f"{self.provider} call failed: {e}") from e

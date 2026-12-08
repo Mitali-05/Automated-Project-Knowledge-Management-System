@@ -14,33 +14,42 @@ logger = logging.getLogger(__name__)
 MAX_SCHEMA_CORRECTIONS = 2
 
 
-def _parse(content):
+def _parse(content, baseline=None, paths=()):
     text = content.strip()
     match = re.fullmatch(r'```(?:json)?\s*([\s\S]*?)\s*```', text)
     if match:
         text = match.group(1)
     try:
-        return AgentExtractionResult.model_validate_json(text)
-    except ValidationError:
+        candidate = json.loads(text)
+    except json.JSONDecodeError:
         repaired = re.sub(r'\\(?![/"\\bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', text)
-        return AgentExtractionResult.model_validate_json(repaired)
+        try:
+            candidate = json.loads(repaired)
+        except json.JSONDecodeError:
+            candidate = AgentExtractionResult.model_validate_json(repaired).model_dump()
+    if baseline is None:
+        return AgentExtractionResult.model_validate(candidate)
+    merged = baseline.model_dump()
+    for path in paths:
+        source, target = candidate, merged
+        try:
+            for key in path[:-1]:
+                source, target = source[key], target[key]
+            target[path[-1]] = source[path[-1]]
+        except (KeyError, IndexError, TypeError) as exc:
+            error = DiagramContractError(f'Missing diagram repair field: {path}')
+            error.path = path
+            error.visual_bundle = paths == VISUAL_PATHS
+            raise error from exc
+    return AgentExtractionResult.model_validate(merged)
 
 
-def _non_diagram_content(result, path=('developer_handover_guide', 'execution_sequence_chart')):
-    data = result.model_dump(exclude={'inspected_files'})
-    container = data
-    for key in path[:-1]:
-        container = container[key]
-    container.pop(path[-1], None)
-    return data
-
-
-def _non_visual_content(result):
-    data=result.model_dump(exclude={'inspected_files','architecture_mermaid_chart','architecture_explanation',
-        'sequence_explanation','technical_diagrams','milestone_timeline_mermaid_chart'})
-    for key in ('execution_sequence_chart','directory_dependency_chart'):
-        data['developer_handover_guide'].pop(key,None)
-    return data
+VISUAL_PATHS = (
+    ('architecture_mermaid_chart',), ('architecture_explanation',),
+    ('sequence_explanation',), ('technical_diagrams',), ('milestone_timeline_mermaid_chart',),
+    ('developer_handover_guide', 'execution_sequence_chart'),
+    ('developer_handover_guide', 'directory_dependency_chart'),
+)
 
 
 async def validate_or_correct_report(content, llm_client, messages, inspected_files,
@@ -52,16 +61,15 @@ async def validate_or_correct_report(content, llm_client, messages, inspected_fi
     A provider/network failure still propagates normally.
     """
     conversation = list(messages)
-    protected_content = None
+    baseline = None
+    paths = ()
     visual_bundle = False
     render_cache = {}
     diagram_path = ('developer_handover_guide', 'execution_sequence_chart')
     for attempt in range(MAX_SCHEMA_CORRECTIONS + 1):
         try:
-            result = _parse(content)
-            actual = _non_visual_content(result) if visual_bundle else _non_diagram_content(result, diagram_path)
-            if protected_content is not None and actual != protected_content:
-                raise ValueError('Diagram correction changed other report content')
+            result = _parse(content, baseline, paths)
+            baseline = result
             validate_report_contract(result, inspected_files)
             if validate_rendering:
                 from app.mcp.render_contract import validate_rendered_report
@@ -70,8 +78,8 @@ async def validate_or_correct_report(content, llm_client, messages, inspected_fi
             diagram_error = isinstance(exc, DiagramContractError)
             if diagram_error:
                 diagram_path = exc.path
-                visual_bundle = visual_bundle or getattr(exc,'visual_bundle',False)
-                protected_content = _non_visual_content(result) if visual_bundle else _non_diagram_content(result, diagram_path)
+                visual_bundle = getattr(exc, 'visual_bundle', False)
+                paths = VISUAL_PATHS if visual_bundle else (diagram_path,)
             errors = ([{'type': 'diagram_contract', 'loc': list(diagram_path),
                         'msg': str(exc)}] if diagram_error else exc.errors(include_input=False, include_url=False))
             diagnostic = json.dumps(errors, default=str)
@@ -102,6 +110,10 @@ async def validate_or_correct_report(content, llm_client, messages, inspected_fi
                      'Put distinct concerns in complete focused views, not cropped fragments. '
                      'The PDF must stay A4 portrait and the deck stays 16:9; never change page size or shrink fonts. '
                      'Use the provided rendered dimensions and effective font-size diagnostic to improve the composition. '
+                     'Note slide diagram containers are wide (11.83 in) and short (4.35 in): if rendered height exceeds 800 px '
+                     '(e.g. a tall vertical filter or state chain), switch that technical view from TD to left-to-right (LR) or '
+                     'collapse branches into at most 3 vertical ranks with shorter 2-3 word labels. '
+                     'If rendered width exceeds 2200 px, shorten labels or arrange stages compactly in TD rows. '
                      'Keep each view compact rather than one long chain. '
                      if visual_bundle else
                      'For a diagram error, change ONLY the Mermaid field identified by loc below; copy all other JSON values verbatim. ')
