@@ -18,9 +18,12 @@ import { useProject } from '../../hooks/useProject'
 import { errorMessage, safeUrl, timeAgo } from '../../lib/format'
 import { syncTone } from '../../lib/tones'
 import { cn } from '../../lib/cn'
+import { useAuth } from '../../context/AuthContext'
+import { finishFirstRun, isFirstRunPending } from '../../lib/firstRun'
 
 export default function OverviewTab() {
   const { detail, reload } = useProject()
+  const { user } = useAuth()
   const { project, repositories } = detail
   const canSync = project.role !== 'viewer'
   const hasRepositories = repositories.length > 0
@@ -42,6 +45,7 @@ export default function OverviewTab() {
   const [syncHistory, setSyncHistory] = useState<SyncHistoryItem[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
+  const [feedbackDismissed, setFeedbackDismissed] = useState(false)
   const pollTimerRef = useRef<number | null>(null)
   const pollGenerationRef = useRef(0)
 
@@ -53,6 +57,12 @@ export default function OverviewTab() {
   const isSyncActive = hasRepositories && (busy === 'sync' || isRunning || Boolean(syncStatus?.active) || hasActiveRepo)
 
   const effectiveSyncStatus = resolveEffectiveSyncStatus(syncStatus, project, repositories, busy === 'sync')
+  const firstRun = user && project.role === 'owner' && !feedbackDismissed && isFirstRunPending(user.id)
+  const firstRunFinished = effectiveSyncStatus?.status === 'COMPLETED' || effectiveSyncStatus?.status === 'FAILED'
+  const dismissFeedback = () => {
+    if (user) finishFirstRun(user.id)
+    setFeedbackDismissed(true)
+  }
 
   const loadSyncHistory = useCallback(async () => {
     try {
@@ -242,6 +252,34 @@ export default function OverviewTab() {
       </div>
 
       {msg && <Alert tone={msg.ok ? 'success' : 'error'}>{msg.text}</Alert>}
+
+      {firstRun && (
+        <Card className="space-y-3 border-primary-indigo/30 p-4 sm:p-5">
+          <h2 className="font-semibold">{firstRunFinished ? 'How did your first extraction go?' : 'Your first extraction'}</h2>
+          {firstRunFinished ? (
+            <>
+              <p className="text-sm text-text-secondary">
+                {effectiveSyncStatus?.status === 'FAILED'
+                  ? 'Tell us what went wrong so we can improve the setup and sync experience.'
+                  : 'Open Knowledge to check a finding against its source. Then tell us what worked and what you’d change.'}
+              </p>
+              <div className="flex flex-wrap items-center gap-3">
+                {effectiveSyncStatus?.status === 'COMPLETED' && (
+                  <Link to={`/app/projects/${project.id}/knowledge`} className="text-sm font-medium text-primary-indigo underline">Review findings</Link>
+                )}
+                <a href="https://forms.gle/VQ2JpjMmMWuwUPer7" target="_blank" rel="noreferrer" onClick={dismissFeedback}
+                  className="rounded-md bg-primary-indigo px-4 py-2 text-sm font-medium text-white">Share feedback</a>
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-text-secondary">
+              {hasRepositories
+                ? 'Track your sync here. If there’s no sync running, select Sync now.'
+                : 'Add a GitHub repository to this project. Start with one you can use for testing.'}
+            </p>
+          )}
+        </Card>
+      )}
 
       {!hasRepositories && <Alert tone="info">No repositories linked. {project.role === 'owner'
         ? <Link to={`/app/projects/${project.id}/settings#repositories`} className="font-medium underline">Add a repository</Link>

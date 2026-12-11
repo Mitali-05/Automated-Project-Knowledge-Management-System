@@ -1,14 +1,13 @@
 import { Link } from 'react-router-dom'
 import { motion, useScroll, useTransform } from 'framer-motion'
 import { ArrowRight, GitPullRequest, Lock, Network, RefreshCw } from 'lucide-react'
-import { Button } from '../components/ui/Button'
 import { AnimatedCard } from '../components/ui/Card'
 import { PublicPage } from '../components/layout/PublicPage'
 
 const features = [
-  { icon: Network, title: 'Auto Knowledge Extraction', text: 'Extract decisions, workflows and module knowledge from your commits and pull requests - no manual entry.', color: 'bg-blue-50 text-primary-blue' },
-  { icon: RefreshCw, title: 'Always Up to Date', text: 'Re-sync on demand. Every item shows how fresh it is, so stale knowledge is easy to spot.', color: 'bg-indigo-50 text-primary-indigo' },
-  { icon: GitPullRequest, title: 'Evidence on Everything', text: 'Each knowledge item links back to the commit or pull request it came from, one click away on GitHub.', color: 'bg-violet-50 text-primary-violet' },
+  { icon: Network, title: 'Explore project knowledge', text: 'Read structured explanations of the repository’s modules, workflows, and technical decisions.', color: 'bg-blue-50 text-primary-blue' },
+  { icon: RefreshCw, title: 'Check for changes', text: 'Recheck drift to see which findings may be affected when their supporting files change.', color: 'bg-indigo-50 text-primary-indigo' },
+  { icon: GitPullRequest, title: 'Follow the evidence', text: 'Open a finding’s source links to check it against the files on GitHub.', color: 'bg-violet-50 text-primary-violet' },
   { icon: Lock, title: 'Private by Default', text: 'Projects are visible only to their project members - like private repositories.', color: 'bg-emerald-50 text-emerald-600' },
 ]
 
@@ -24,20 +23,17 @@ export default function LandingPage() {
         <div className="container mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-2 lg:gap-12">
             <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.8, ease: 'easeOut' }} className="max-w-2xl">
-              <p className="mb-4 sm:mb-5 inline-block rounded-full border border-primary-indigo/20 bg-primary-light-indigo px-3 py-1 text-xs font-semibold text-primary-indigo">
-                Zero manual documentation
-              </p>
               <h1 className="mb-5 sm:mb-6 text-3xl sm:text-5xl lg:text-6xl font-bold leading-[1.1] tracking-tight text-text-primary">
-                Automated Project <br />
-                <span className="bg-gradient-to-r from-primary-blue via-primary-indigo to-primary-violet bg-clip-text text-transparent">Knowledge Management</span>
+                Understand your GitHub repository
               </h1>
               <p className="mb-6 sm:mb-8 max-w-xl text-base sm:text-lg leading-relaxed text-text-secondary">
-                Connect your GitHub repositories once. PRISM extracts and organises your project knowledge from real engineering activity and keeps it up to date.
+                PRISM turns source files into a searchable knowledge base with links to the code. Ask questions in plain English and connect Jira for extra project context.
               </p>
               <div className="flex flex-col gap-3 sm:flex-row">
-                <Link to="/register"><Button size="lg" className="w-full gap-2 sm:w-auto h-12">Get Started Free <ArrowRight size={18} aria-hidden /></Button></Link>
-                <Link to="/how-it-works"><Button variant="outline" size="lg" className="w-full sm:w-auto h-12">See how it works</Button></Link>
+                <Link to="/register" className="inline-flex h-12 items-center justify-center gap-2 rounded-md bg-primary-indigo px-5 font-medium text-white hover:bg-primary-violet">Create account <ArrowRight size={18} aria-hidden /></Link>
+                <Link to="/how-it-works" className="inline-flex h-12 items-center justify-center rounded-md border border-surface-border px-5 font-medium hover:bg-surface-card">See how it works</Link>
               </div>
+              <p className="mt-4 text-sm text-text-secondary">Start with a public or test repository. Already registered? <Link to="/login" className="font-medium text-primary-indigo underline">Sign in</Link></p>
             </motion.div>
 
             <motion.div style={{ opacity, scale }} className="relative mx-auto w-full min-w-0 max-w-2xl">
@@ -48,6 +44,16 @@ export default function LandingPage() {
             </motion.div>
           </div>
         </div>
+      </section>
+
+      <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
+        <h2 className="text-2xl font-semibold">Try PRISM with a repository</h2>
+        <ol className="mt-4 grid list-decimal gap-4 pl-5 text-sm text-text-secondary sm:grid-cols-3 sm:gap-8">
+          <li>Create an account, then add a GitHub repository to a project.</li>
+          <li>Start a sync and wait for the analysis to finish.</li>
+          <li>Open Knowledge or Ask PRISM and follow the links back to the source files.</li>
+        </ol>
+        <a href="https://forms.gle/VQ2JpjMmMWuwUPer7" className="mt-5 inline-block font-medium text-primary-indigo underline">Share feedback after trying PRISM</a>
       </section>
 
       <section id="features" className="border-y border-surface-border bg-surface-card py-14 sm:py-24">

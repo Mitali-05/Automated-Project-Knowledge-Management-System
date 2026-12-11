@@ -1,9 +1,15 @@
+import itertools
+import threading
 import requests
 import re
 import os
 
 import time
 import jwt
+
+_token_cursor = itertools.count()
+_token_lock = threading.Lock()
+_branch_cache: dict[tuple[bool, str, str], tuple[str, float]] = {}
 
 def get_github_app_jwt(app_id: str, private_key_path: str) -> str:
     with open(private_key_path, 'r') as f:
@@ -64,27 +70,81 @@ def raise_for_github_status(response):
     response.raise_for_status()
 
 
-def _github_headers(token: str | None) -> dict[str, str]:
+def public_token_pool(token: str | None = None) -> list[str | None]:
+    """Return explicit installation token or deduplicated GITHUB_TOKENS/GITHUB_TOKEN pool."""
+    if token and token.strip() and token.strip() != "__NONE__":
+        return [token.strip()]
+    pool: list[str] = []
+    for raw in os.getenv("GITHUB_TOKENS", "").split(","):
+        cleaned = raw.strip()
+        if cleaned and cleaned not in pool:
+            pool.append(cleaned)
+    single = os.getenv("GITHUB_TOKEN", "").strip()
+    if single and single not in pool:
+        pool.append(single)
+    return pool if pool else [None]
+
+
+def _github_headers(token: str | None = None) -> dict[str, str]:
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    credential = token or os.getenv('GITHUB_TOKEN', '').strip()
+    credential = token
+    if credential is None:
+        pool = public_token_pool(None)
+        credential = pool[0]
     if credential:
         headers["Authorization"] = f"Bearer {credential}"
     return headers
 
 
-def fetch_head_commit(token: str | None, owner: str, repo: str) -> dict:
+def _is_rate_limit_response(response) -> bool:
+    return response.status_code in (403, 429) and (
+        response.status_code == 429
+        or response.headers.get("X-RateLimit-Remaining") == "0"
+        or response.headers.get("Retry-After")
+        or "rate limit" in response.text.lower()
+    )
+
+
+def github_get(url: str, *, token: str | None = None, params=None, timeout: int = 30):
+    """Issue a GitHub GET request, rotating across GITHUB_TOKENS if a pool token is rate-limited."""
+    pool = public_token_pool(token)
+    if len(pool) > 1:
+        with _token_lock:
+            start = next(_token_cursor) % len(pool)
+        ordered = pool[start:] + pool[:start]
+    else:
+        ordered = pool
+
+    last_rate_limited = None
+    for idx, cred in enumerate(ordered):
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if cred:
+            headers["Authorization"] = f"Bearer {cred}"
+        response = requests.get(url, headers=headers, params=params, timeout=timeout)
+        if _is_rate_limit_response(response) and idx < len(ordered) - 1:
+            last_rate_limited = response
+            continue
+        raise_for_github_status(response)
+        return response
+    raise_for_github_status(last_rate_limited)
+
+
+def fetch_head_commit(token: str | None, owner: str, repo: str, branch: str | None = None) -> dict:
     """Resolve the default branch and latest HEAD commit SHA from GitHub without downloading the tree."""
     from urllib.parse import quote
-    headers = _github_headers(token)
     base = f"https://api.github.com/repos/{owner}/{repo}"
-    metadata = requests.get(base, headers=headers, timeout=30)
-    raise_for_github_status(metadata)
-    details = metadata.json()
-    if not token and details.get("private") is not False:
-        raise RuntimeError("Repository is not confirmed public. Connect GitHub for private access.")
-    branch = details["default_branch"]
-    commit_res = requests.get(f"{base}/commits/{quote(branch, safe='')}", headers=headers, timeout=30)
-    raise_for_github_status(commit_res)
+    if not branch:
+        cached = _branch_cache.get((bool(token), owner.lower(), repo.lower()))
+        if cached and (time.monotonic() - cached[1]) < 120.0:
+            branch = cached[0]
+    if not branch:
+        metadata = github_get(base, token=token, timeout=30)
+        details = metadata.json()
+        if not token and details.get("private") is not False:
+            raise RuntimeError("Repository is not confirmed public. Connect GitHub for private access.")
+        branch = details["default_branch"]
+        _branch_cache[(bool(token), owner.lower(), repo.lower())] = (branch, time.monotonic())
+    commit_res = github_get(f"{base}/commits/{quote(branch, safe='')}", token=token, timeout=30)
     commit_data = commit_res.json()
     return {
         "sha": commit_data.get("sha"),
@@ -97,14 +157,12 @@ def fetch_head_commit(token: str | None, owner: str, repo: str) -> dict:
 def fetch_commit_compare(token: str | None, owner: str, repo: str, base_sha: str, head_sha: str) -> dict:
     """Fetch changed files between base_sha and head_sha via GitHub Compare API."""
     from urllib.parse import quote
-    headers = _github_headers(token)
     base = f"https://api.github.com/repos/{owner}/{repo}"
-    response = requests.get(
+    response = github_get(
         f"{base}/compare/{quote(base_sha, safe='')}...{quote(head_sha, safe='')}",
-        headers=headers,
+        token=token,
         timeout=30,
     )
-    raise_for_github_status(response)
     data = response.json()
     return {
         "status": data.get("status", "unknown"),
@@ -119,12 +177,10 @@ def fetch_file_content(token: str | None, owner: str, repo: str, path: str, ref:
     import base64
     from urllib.parse import quote
     from app.core.config import MAX_FILE_BYTES
-    headers = _github_headers(token)
     clean_path = path.lstrip("/")
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(clean_path, safe='/')}"
     params = {"ref": ref} if ref else None
-    response = requests.get(url, headers=headers, params=params, timeout=30)
-    raise_for_github_status(response)
+    response = github_get(url, token=token, params=params, timeout=30)
     data = response.json()
     if not isinstance(data, dict) or data.get("type") != "file":
         raise ValueError(f"Path '{clean_path}' is not a regular file")
@@ -137,20 +193,15 @@ def fetch_file_content(token: str | None, owner: str, repo: str, path: str, ref:
 
 def fetch_repo_tree(token: str | None, owner: str, repo: str) -> list:
     """Resolve the real default branch; propagate HTTP and parsing failures."""
-    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    credential = token or os.getenv('GITHUB_TOKEN', '').strip()
-    if credential:
-        headers["Authorization"] = f"Bearer {credential}"
     base = f"https://api.github.com/repos/{owner}/{repo}"
-    metadata = requests.get(base, headers=headers, timeout=30)
-    raise_for_github_status(metadata)
+    metadata = github_get(base, token=token, timeout=30)
     details = metadata.json()
     if not token and details.get("private") is not False:
         raise RuntimeError("Repository is not confirmed public. Connect GitHub for private access.")
     branch = details["default_branch"]
+    _branch_cache[(bool(token), owner.lower(), repo.lower())] = (branch, time.monotonic())
     from urllib.parse import quote
-    response = requests.get(f"{base}/git/trees/{quote(branch, safe='')}?recursive=1", headers=headers, timeout=30)
-    raise_for_github_status(response)
+    response = github_get(f"{base}/git/trees/{quote(branch, safe='')}?recursive=1", token=token, timeout=30)
     data = response.json()
     if data.get("truncated"):
         raise RuntimeError("Repository tree is truncated; complete extraction cannot be verified")

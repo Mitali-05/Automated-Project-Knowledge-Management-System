@@ -39,11 +39,11 @@ export default function LoginPage() {
   return (
     <AuthLayout
       image="/lock-illustration.jpg" imageAlt="PRISM security lock" imageClass="w-80 mix-blend-darken"
-      heading="Welcome to PRISM" text="Your project knowledge, extracted from the work your team already does."
+      heading="Your project knowledge in PRISM" text="Return to your repositories, review cited findings, and ask questions about the code."
     >
       <div className="mb-8 text-center">
-        <h1 className="text-3xl font-bold text-text-primary">Welcome back</h1>
-        <p className="mt-2 text-sm text-text-secondary">Sign in to your team workspace</p>
+        <h1 className="text-3xl font-bold text-text-primary">Sign in to PRISM</h1>
+        <p className="mt-2 text-sm text-text-secondary">Use the email and password for your PRISM account.</p>
       </div>
       <form className="space-y-6" onSubmit={onSubmit} noValidate>
         {error && <Alert>{error}</Alert>}

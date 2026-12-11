@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { ApiError } from '../../api/client'
 import { userApi } from '../../api/endpoints'
 import { PageContainer, PageHeader } from '../../components/layout/PageContainer'
@@ -12,7 +13,12 @@ import { errorMessage } from '../../lib/format'
 interface Msg { ok: boolean; text: string }
 
 export default function SettingsPage() {
-  const { user, setUser } = useAuth()
+  const { user, setUser, logout } = useAuth()
+  const navigate = useNavigate()
+  const deleteDialog = useRef<HTMLDialogElement>(null)
+  const [deletePassword, setDeletePassword] = useState('')
+  const [deleteError, setDeleteError] = useState('')
+  const [deleting, setDeleting] = useState(false)
   const [name, setName] = useState(user?.name ?? '')
   const [profileMsg, setProfileMsg] = useState<Msg | null>(null)
   const [savingProfile, setSavingProfile] = useState(false)
@@ -54,6 +60,22 @@ export default function SettingsPage() {
     }
   }
 
+  const deleteAccount = async (e: FormEvent) => {
+    e.preventDefault()
+    if (deleting || !deletePassword) return
+    setDeleting(true)
+    setDeleteError('')
+    try {
+      await userApi.deleteAccount(deletePassword)
+      logout()
+      navigate('/', { replace: true })
+    } catch (err) {
+      setDeleteError(errorMessage(err))
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   return (
     <PageContainer narrow>
       <PageHeader title="Settings" subtitle="Manage your account." />
@@ -77,6 +99,29 @@ export default function SettingsPage() {
             <Input label="New password" type="password" autoComplete="new-password" required value={next} onChange={(e) => setNext(e.target.value)} error={pwErrors.newPassword} hint="8+ characters with a letter and a number." />
             <Button type="submit" isLoading={savingPw} disabled={!current || !next} className="w-full sm:w-auto">Change password</Button>
           </form>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader><CardTitle>Delete account</CardTitle></CardHeader>
+        <CardContent className="space-y-4 p-4 sm:p-6">
+          <p className="text-sm text-text-secondary">Permanently delete your account, personal workspace, projects, and conversations. Transfer ownership of shared projects and teams first.</p>
+          <Button variant="danger" onClick={() => deleteDialog.current?.showModal()}>Delete account</Button>
+          <dialog ref={deleteDialog} aria-labelledby="delete-account-title"
+            className="m-auto w-[calc(100%-2rem)] max-w-md rounded-xl bg-surface-card p-6 text-text-primary shadow-xl backdrop:bg-black/50"
+            onCancel={(e) => { if (deleting) e.preventDefault() }}
+            onClose={() => { setDeletePassword(''); setDeleteError('') }}>
+            <h2 id="delete-account-title" className="text-lg font-semibold">Permanently delete your account?</h2>
+            <p className="mt-2 text-sm text-text-secondary">Enter your current password to confirm.</p>
+            <form onSubmit={deleteAccount} className="mt-4 space-y-4">
+              {deleteError && <Alert tone="error">{deleteError}</Alert>}
+              <Input label="Current password" type="password" autoComplete="current-password" required
+                value={deletePassword} onChange={(e) => setDeletePassword(e.target.value)} />
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="outline" disabled={deleting} onClick={() => deleteDialog.current?.close()}>Cancel</Button>
+                <Button variant="danger" type="submit" isLoading={deleting} disabled={!deletePassword}>Permanently delete</Button>
+              </div>
+            </form>
+          </dialog>
         </CardContent>
       </Card>
     </PageContainer>

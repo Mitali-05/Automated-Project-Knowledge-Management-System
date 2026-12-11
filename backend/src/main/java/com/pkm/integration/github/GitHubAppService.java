@@ -22,6 +22,8 @@ import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.web.client.HttpClientErrorException;
 
 /** Talks to the GitHub REST API as the PRISM GitHub App. Secrets are never logged or returned to callers. */
 @Service
@@ -56,6 +58,10 @@ public class GitHubAppService {
     private String redirectUri;
     @Value("${app.github.token:${GITHUB_TOKEN:}}")
     private String githubToken;
+    @Value("${app.github.tokens:${GITHUB_TOKENS:}}")
+    private String githubTokens;
+
+    private final AtomicInteger publicTokenCursor = new AtomicInteger();
 
     private final RestClient github = RestClient.builder()
             .baseUrl(API)
@@ -175,61 +181,109 @@ public class GitHubAppService {
     }
 
     public CommitInfo getHeadCommit(String owner, String repo, String installationId) {
-        String token = (installationId != null && notBlank(installationId) && isConfigured())
-                ? installationToken(installationId) : (notBlank(githubToken) ? githubToken : null);
-        try {
-            var req = github.get().uri("/repos/{owner}/{repo}/commits/HEAD", owner, repo);
-            if (token != null) {
-                req.headers(h -> h.setBearerAuth(token));
-            }
-            JsonNode body = req.retrieve().body(JsonNode.class);
-            if (body == null || !body.hasNonNull("sha")) {
+        List<String> tokens = resolvePublicOrInstallationTokens(installationId);
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            try {
+                var req = github.get().uri("/repos/{owner}/{repo}/commits/HEAD", owner, repo);
+                if (token != null) {
+                    req.headers(h -> h.setBearerAuth(token));
+                }
+                JsonNode body = req.retrieve().body(JsonNode.class);
+                if (body == null || !body.hasNonNull("sha")) {
+                    return null;
+                }
+                String sha = body.get("sha").asText();
+                String message = body.path("commit").path("message").asText("");
+                String author = body.path("commit").path("author").path("name").asText("Unknown");
+                String dateStr = body.path("commit").path("author").path("date").asText(null);
+                Instant date = dateStr != null ? Instant.parse(dateStr) : Instant.now();
+                return new CommitInfo(sha, message, author, date);
+            } catch (HttpClientErrorException e) {
+                if ((e.getStatusCode().value() == 403 || e.getStatusCode().value() == 429) && i < tokens.size() - 1) {
+                    continue;
+                }
+                log.warn("Failed to get head commit for {}/{}: {}", owner, repo, e.getMessage());
+                return null;
+            } catch (Exception e) {
+                log.warn("Failed to get head commit for {}/{}: {}", owner, repo, e.getMessage());
                 return null;
             }
-            String sha = body.get("sha").asText();
-            String message = body.path("commit").path("message").asText("");
-            String author = body.path("commit").path("author").path("name").asText("Unknown");
-            String dateStr = body.path("commit").path("author").path("date").asText(null);
-            Instant date = dateStr != null ? Instant.parse(dateStr) : Instant.now();
-            return new CommitInfo(sha, message, author, date);
-        } catch (Exception e) {
-            log.warn("Failed to get head commit for {}/{}: {}", owner, repo, e.getMessage());
-            return null;
         }
+        return null;
     }
 
     public CompareResult compareCommits(String owner, String repo, String baseSha, String headSha, String installationId) {
         if (baseSha == null || headSha == null || baseSha.isBlank() || headSha.isBlank() || baseSha.equals(headSha)) {
             return new CompareResult(baseSha, headSha, "identical", List.of());
         }
-        String token = (installationId != null && notBlank(installationId) && isConfigured())
-                ? installationToken(installationId) : (notBlank(githubToken) ? githubToken : null);
-        try {
-            var req = github.get().uri("/repos/{owner}/{repo}/compare/{base}...{head}", owner, repo, baseSha, headSha);
-            if (token != null) {
-                req.headers(h -> h.setBearerAuth(token));
+        List<String> tokens = resolvePublicOrInstallationTokens(installationId);
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            try {
+                var req = github.get().uri("/repos/{owner}/{repo}/compare/{base}...{head}", owner, repo, baseSha, headSha);
+                if (token != null) {
+                    req.headers(h -> h.setBearerAuth(token));
+                }
+                JsonNode body = req.retrieve().body(JsonNode.class);
+                if (body == null) {
+                    return new CompareResult(baseSha, headSha, "unknown", List.of());
+                }
+                String status = body.path("status").asText("unknown");
+                List<FileChange> changes = new ArrayList<>();
+                JsonNode files = body.path("files");
+                if (files.isArray()) {
+                    for (JsonNode f : files) {
+                        changes.add(new FileChange(
+                                f.path("filename").asText(""),
+                                f.path("status").asText("modified"),
+                                f.path("previous_filename").isNull() ? null : f.path("previous_filename").asText(null)
+                        ));
+                    }
+                }
+                return new CompareResult(baseSha, headSha, status, changes);
+            } catch (HttpClientErrorException e) {
+                if ((e.getStatusCode().value() == 403 || e.getStatusCode().value() == 429) && i < tokens.size() - 1) {
+                    continue;
+                }
+                log.warn("Failed to compare commits {}...{} for {}/{}: {}", baseSha, headSha, owner, repo, e.getMessage());
+                return new CompareResult(baseSha, headSha, "error", List.of());
+            } catch (Exception e) {
+                log.warn("Failed to compare commits {}...{} for {}/{}: {}", baseSha, headSha, owner, repo, e.getMessage());
+                return new CompareResult(baseSha, headSha, "error", List.of());
             }
-            JsonNode body = req.retrieve().body(JsonNode.class);
-            if (body == null) {
-                return new CompareResult(baseSha, headSha, "unknown", List.of());
-            }
-            String status = body.path("status").asText("unknown");
-            List<FileChange> changes = new ArrayList<>();
-            JsonNode files = body.path("files");
-            if (files.isArray()) {
-                for (JsonNode f : files) {
-                    changes.add(new FileChange(
-                            f.path("filename").asText(""),
-                            f.path("status").asText("modified"),
-                            f.path("previous_filename").isNull() ? null : f.path("previous_filename").asText(null)
-                    ));
+        }
+        return new CompareResult(baseSha, headSha, "error", List.of());
+    }
+
+    private List<String> resolvePublicOrInstallationTokens(String installationId) {
+        if (installationId != null && notBlank(installationId) && isConfigured()) {
+            return List.of(installationToken(installationId));
+        }
+        List<String> pool = new ArrayList<>();
+        if (notBlank(githubTokens)) {
+            for (String raw : githubTokens.split(",")) {
+                String cleaned = raw.trim();
+                if (!cleaned.isEmpty() && !pool.contains(cleaned)) {
+                    pool.add(cleaned);
                 }
             }
-            return new CompareResult(baseSha, headSha, status, changes);
-        } catch (Exception e) {
-            log.warn("Failed to compare commits {}...{} for {}/{}: {}", baseSha, headSha, owner, repo, e.getMessage());
-            return new CompareResult(baseSha, headSha, "error", List.of());
         }
+        if (notBlank(githubToken) && !pool.contains(githubToken.trim())) {
+            pool.add(githubToken.trim());
+        }
+        if (pool.isEmpty()) {
+            return java.util.Collections.singletonList((String) null);
+        }
+        if (pool.size() == 1) {
+            return pool;
+        }
+        int start = Math.floorMod(publicTokenCursor.getAndIncrement(), pool.size());
+        List<String> rotated = new ArrayList<>(pool.size());
+        for (int i = 0; i < pool.size(); i++) {
+            rotated.add(pool.get((start + i) % pool.size()));
+        }
+        return rotated;
     }
 
     /**

@@ -16,6 +16,8 @@ Settings (environment or .env):
     PRISM_API_URL        backend base URL                       (default http://localhost:8081)
     INGEST_SERVICE_KEY   must equal the backend's INGEST_SERVICE_KEY  (required)
     PRISM_POLL_SECONDS   how often to look for work             (default 10)
+    PRISM_PARALLEL_EXTRACTION   enable parallel extraction (default false)
+    PRISM_EXTRACTION_API_KEY_2 through _5 configure additional extraction slots
     Private GitHub credentials come from the backend workspace installation.
 """
 from __future__ import annotations
@@ -27,7 +29,10 @@ import os
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
 from typing import Any, Optional
 
 import requests
@@ -39,6 +44,22 @@ API_URL = os.getenv("PRISM_API_URL", "http://localhost:8080").rstrip("/")
 SERVICE_KEY = os.getenv("INGEST_SERVICE_KEY", "").strip()
 POLL_SECONDS = int(os.getenv("PRISM_POLL_SECONDS", "10"))
 HTTP_TIMEOUT = 60
+_extraction_client = ContextVar("extraction_client", default=None)
+_export_lock = Lock()
+
+
+def _get_extraction_client():
+    from app.core.llm_client import get_report_agent_client
+
+    return _extraction_client.get() or get_report_agent_client()
+
+
+def _export_reports(result, owner, name):
+    from app.utils.exporter import generate_pdf_report
+    from app.utils.pptx_exporter import generate_pptx_deck
+
+    with _export_lock:
+        return generate_pdf_report(result, owner, name), generate_pptx_deck(result, owner, name)
 
 # The pipeline's knowledge types -> the labels shown in the web app.
 TYPE_LABELS = {
@@ -76,6 +97,12 @@ class PrismApi:
     def repositories(self, status: str) -> list[dict]:
         r = self.http.get(f"{self.base}/api/ingest/repositories", params={"status": status}, timeout=HTTP_TIMEOUT)
         return self._check(r).json()
+
+    def claim_repository(self) -> Optional[dict]:
+        response = self._check(self.http.post(
+            f"{self.base}/api/ingest/repositories/claim", timeout=HTTP_TIMEOUT,
+        ))
+        return None if response.status_code == 204 else response.json()
 
     def set_status(
         self,
@@ -211,9 +238,7 @@ def _synthesize_incremental_knowledge(
     removed_paths: list[str],
     existing_items: list[dict],
 ) -> dict:
-    from app.core.config import LLM1_API_KEY, LLM1_PROVIDER
-    from app.core.llm_client import LLMClient
-    llm = LLMClient(LLM1_PROVIDER, LLM1_API_KEY)
+    llm = _get_extraction_client()
     existing_brief = [
         {
             "title": item.get("title"),
@@ -362,11 +387,8 @@ def _try_incremental_sync(
     )
 
     fetched_files: list[dict] = []
-    for cf in candidate_files[:15]:
-        try:
-            content = fetch_file_content(token, owner, name, cf["path"], ref=head_sha)
-        except Exception:
-            content = ""
+    for cf in candidate_files:
+        content = fetch_file_content(token, owner, name, cf["path"], ref=head_sha)
         fetched_files.append({**cf, "content": content})
 
     allowed_paths = {f["path"] for f in fetched_files}
@@ -391,17 +413,20 @@ def _try_incremental_sync(
             owner, name, checkpoint_sha, head_sha,
             fetched_files, removed_paths, ctx.get("existingKnowledge") or [],
         )
-        raw_updates = delta.get("updated_items") or []
+        raw_updates = delta.get("updated_items")
+        if not isinstance(raw_updates, list):
+            raise ValueError("AI returned an invalid list of checkpoint updates. The checkpoint was preserved.")
     else:
         raw_updates = []
 
     valid_updates: list[KnowledgeItem] = []
     for raw in raw_updates:
         if not isinstance(raw, dict):
-            continue
-        ev = [p for p in (raw.get("evidence_ids") or []) if isinstance(p, str) and p in allowed_paths]
-        if not ev and fetched_files:
-            ev = [fetched_files[0]["path"]]
+            raise ValueError("AI returned an invalid checkpoint update. The checkpoint was preserved.")
+        ev = raw.get("evidence_ids")
+        if not isinstance(ev, list) or not ev or any(
+                not isinstance(path, str) or path not in allowed_paths for path in ev):
+            raise ValueError("A checkpoint update cited unavailable source. The checkpoint was preserved.")
         try:
             item = KnowledgeItem(
                 title=str(raw.get("title") or "").strip()[:500],
@@ -413,10 +438,11 @@ def _try_incremental_sync(
                 confidence=float(raw.get("confidence")) if raw.get("confidence") is not None else 0.85,
                 evidence_ids=ev,
             )
-            if item.title and item.summary:
-                valid_updates.append(item)
-        except Exception:
-            continue
+        except (ValueError, TypeError) as exc:
+            raise ValueError("AI returned an invalid checkpoint update. The checkpoint was preserved.") from exc
+        if not item.title or not item.summary:
+            raise ValueError("A checkpoint update is missing its title or summary. The checkpoint was preserved.")
+        valid_updates.append(item)
 
     if valid_updates:
         _emit_telemetry(
@@ -434,10 +460,7 @@ def _try_incremental_sync(
         context_res = api.http.get(f"{api.base}/api/ingest/jira/context/{project_id}", timeout=HTTP_TIMEOUT)
         result.jira_context = api._check(context_res).json()
 
-        from app.utils.exporter import generate_pdf_report
-        from app.utils.pptx_exporter import generate_pptx_deck
-        pdf = generate_pdf_report(result, owner, name)
-        deck = generate_pptx_deck(result, owner, name)
+        pdf, deck = _export_reports(result, owner, name)
 
         delta_wrapper = type("DeltaResult", (), {"knowledge_items": valid_updates})()
         api.knowledge(project_id, repo_id, to_ingest_items(delta_wrapper, owner, name))
@@ -467,9 +490,7 @@ def _try_incremental_sync(
 
 def run_pipeline(repo: dict, token: str):
     """Runs the existing extraction pipeline. Returns (result, file_tree)."""
-    from app.core.config import LLM1_API_KEY, LLM1_PROVIDER
-    from app.core.llm_client import LLMClient
-    from app.github.auth import check_repo_access, fetch_head_commit, fetch_repo_tree
+    from app.github.auth import check_repo_access, fetch_file_content, fetch_head_commit, fetch_repo_tree
     from app.mcp.agent import emit_agent_progress, run_autonomous_extraction
     from app.mcp.service import GitHubMCPClientService
 
@@ -495,21 +516,26 @@ def run_pipeline(repo: dict, token: str):
     emit_agent_progress(30, "GitHub Connection", f"Loaded {len(tree)} repository paths; starting AI agent...",
                         f"STATUS: 30 | GITHUB_READY | Loaded {len(tree)} entries" + (f" (HEAD {head_sha[:7]})" if head_sha else ""))
 
-    llm = LLMClient(LLM1_PROVIDER, LLM1_API_KEY)
+    llm = _get_extraction_client()
+
+    def read_source(path):
+        return fetch_file_content(token, owner, name, path, ref=head_sha)
 
     async def go():
         if token is None:
             from app.mcp.public_session import PublicRepositorySession
             session = PublicRepositorySession(owner, name)
             await asyncio.to_thread(session.verify_public)
-            return await run_autonomous_extraction(owner, name, llm, session, file_tree=tree, project_id=log_id)
+            return await run_autonomous_extraction(
+                owner, name, llm, session, file_tree=tree, project_id=log_id, read_source=read_source)
         service = GitHubMCPClientService(access_token=token)
         async with service.connect() as session:
-            return await run_autonomous_extraction(owner, name, llm, session, file_tree=tree, project_id=log_id)
+            return await run_autonomous_extraction(
+                owner, name, llm, session, file_tree=tree, project_id=log_id, read_source=read_source)
 
     result, tools = asyncio.run(go())
     if not result or not result.knowledge_items:
-        raise RuntimeError("No architectural knowledge could be synthesized from this repository.")
+        raise RuntimeError("AI returned no knowledge findings from the inspected source.")
     log.info("Agent finished (%d tool calls, %d knowledge items)", len(tools), len(result.knowledge_items))
 
     emit_agent_progress(67, "Knowledge Extraction", "Verification agent auditing claims and grounding...",
@@ -527,13 +553,14 @@ def run_pipeline(repo: dict, token: str):
     return result, tree
 
 
-def process(api: PrismApi, repo: dict) -> None:
+def process(api: PrismApi, repo: dict, *, already_claimed: bool = False) -> None:
     repo_id, project_id = repo["repositoryId"], repo["projectId"]
     owner, name = repo["owner"], repo["name"]
     label = f"{owner}/{name}"
     log.info("Claiming %s (repository %s, project %s)", label, repo_id, project_id)
     try:
-        api.set_status(repo_id, "SYNCING")
+        if not already_claimed:
+            api.set_status(repo_id, "SYNCING")
         # Access mode is selected before authentication, never after an auth failure.
         if repo.get("githubInstallationId"):
             token = api.github_token(repo_id)
@@ -573,11 +600,8 @@ def process(api: PrismApi, repo: dict) -> None:
         context = api.http.get(f"{api.base}/api/ingest/jira/context/{project_id}", timeout=HTTP_TIMEOUT)
         result.jira_context = api._check(context).json()
 
-        from app.utils.exporter import generate_pdf_report
-        from app.utils.pptx_exporter import generate_pptx_deck
         # Validate both exports before replacing any published content.
-        pdf = generate_pdf_report(result, owner, name)
-        deck = generate_pptx_deck(result, owner, name)
+        pdf, deck = _export_reports(result, owner, name)
         items = to_ingest_items(result, owner, name)
         api.knowledge(project_id, repo_id, items)
         _emit_telemetry(api, repo_id, 84, "Vector Indexing",
@@ -617,7 +641,12 @@ def process(api: PrismApi, repo: dict) -> None:
         curr = e
         while hasattr(curr, "exceptions") and getattr(curr, "exceptions"):
             curr = curr.exceptions[0]
-        err_msg = str(curr)
+        from app.core.llm_client import provider_failure_message
+        from app.github.auth import GitHubRateLimitError
+        if isinstance(curr, GitHubRateLimitError):
+            err_msg = "GitHub rate limit reached while reading the repository. Retry after quota resets."
+        else:
+            err_msg = provider_failure_message(curr) or str(curr)
         log.error("Extraction failed for %s: %s", label, err_msg)
         log.debug(traceback.format_exc())
         try:
@@ -630,15 +659,12 @@ def refresh_jira_reports(api):
     import json
     import base64
     from app.core.models import AgentExtractionResult
-    from app.utils.exporter import generate_pdf_report
-    from app.utils.pptx_exporter import generate_pptx_deck
     response = api.http.post(f"{api.base}/api/ingest/jira/reports/claim", timeout=HTTP_TIMEOUT)
     for job in api._check(response).json():
         try:
             result = AgentExtractionResult.model_validate_json(job['report'])
             result.jira_context = job['issues']
-            pdf = generate_pdf_report(result, job['repo_owner'], job['repo_name'])
-            deck = generate_pptx_deck(result, job['repo_owner'], job['repo_name'])
+            pdf, deck = _export_reports(result, job['repo_owner'], job['repo_name'])
             body = dict(id=job['id'], generatedAt=job['base_version'], report=result.model_dump(mode='json'),
                         pdf=base64.b64encode(pdf).decode(), pptx=base64.b64encode(deck).decode())
         except Exception as exc:
@@ -648,12 +674,68 @@ def refresh_jira_reports(api):
         api._check(saved)
 
 
+def _run_extraction_lane(api, repo, client):
+    context = _extraction_client.set(client)
+    try:
+        process(api, repo, already_claimed=True)
+    finally:
+        _extraction_client.reset(context)
+
+
+def _fill_extraction_lanes(api, executor, lanes, active):
+    for lane, (lane_api, client) in enumerate(lanes):
+        future = active.get(lane)
+        if future is not None:
+            if not future.done():
+                continue
+            del active[lane]
+            try:
+                future.result()
+            except Exception:
+                log.exception("Extraction lane %s stopped unexpectedly", lane + 1)
+        repo = api.claim_repository()
+        if repo is not None:
+            active[lane] = executor.submit(_run_extraction_lane, lane_api, repo, client)
+
+
+def _parallel_extraction_clients():
+    from app.core.llm_client import LLMClient, get_report_agent_client, get_verification_agent_client
+
+    primary = get_report_agent_client()
+    extra_keys = [
+        os.getenv(f"PRISM_EXTRACTION_API_KEY_{slot}", "").strip()
+        for slot in range(2, 6)
+    ]
+    if any(extra_keys):
+        keys = [primary.api_key, *(key for key in extra_keys if key)]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Each extraction slot requires a distinct credential")
+        clients = [primary, *(
+            LLMClient(provider=primary.provider, api_key=key, model=primary.model)
+            for key in keys[1:]
+        )]
+    else:
+        clients = [primary, get_verification_agent_client()]
+    if any(client.client is None for client in clients):
+        raise ValueError("Tool-capable clients are required")
+    return clients
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     if not SERVICE_KEY:
         print("INGEST_SERVICE_KEY is not set. Use the same value as the backend's .env.", file=sys.stderr)
         return 1
     api = PrismApi(API_URL, SERVICE_KEY)
+    lanes = []
+    if os.getenv("PRISM_PARALLEL_EXTRACTION", "").strip().lower() == "true":
+        try:
+            clients = _parallel_extraction_clients()
+        except Exception:
+            log.error("Parallel extraction requires valid tool-capable client configurations.")
+            return 1
+        lanes = [(PrismApi(API_URL, SERVICE_KEY), client) for client in clients]
+        log.info("Parallel extraction enabled with %s slots", len(lanes))
     root = Path(__file__).resolve().parent
     revision = hashlib.sha256()
     for relative in ['prism_bridge.py', 'app/mcp/agent.py', 'app/mcp/report_output.py',
@@ -673,16 +755,21 @@ def main() -> int:
     except Exception as e:
         log.warning("Could not check for interrupted work: %s", e)
 
-    while True:
-        try:
-            refresh_jira_reports(api)
-            for repo in api.repositories("PENDING"):
-                process(api, repo)
-        except requests.RequestException as e:
-            log.warning("Backend not reachable (%s). Retrying...", e)
-        except Exception as e:
-            log.error("Unexpected error: %s", e)
-        time.sleep(POLL_SECONDS)
+    active = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(lanes))) as executor:
+        while True:
+            try:
+                if lanes:
+                    _fill_extraction_lanes(api, executor, lanes, active)
+                else:
+                    while (repo := api.claim_repository()) is not None:
+                        process(api, repo, already_claimed=True)
+                refresh_jira_reports(api)
+            except requests.RequestException as e:
+                log.warning("Backend not reachable (%s). Retrying...", e)
+            except Exception as e:
+                log.error("Unexpected error: %s", e)
+            time.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":

@@ -60,12 +60,36 @@ def is_transient_llm_error(exc: Exception) -> bool:
     return any(marker in text for marker in _TRANSIENT_MARKERS)
 
 
+def provider_failure_message(exc: Exception) -> str | None:
+    """Map provider failures to safe, actionable sync status messages."""
+    while exc is not None:
+        status = getattr(exc, "status_code", None)
+        message = str(exc).lower()
+        if status == 429 or "error code: 429" in message or "resource_exhausted" in message:
+            return "The AI provider rate or usage limit was reached. Retry after quota is available."
+        if status in (401, 403) or "invalid_api_key" in message:
+            return "The AI provider rejected the configured credentials. Contact the PRISM administrator."
+        if is_transient_llm_error(exc):
+            return "The AI provider is temporarily unavailable. Retry once the provider recovers."
+        exc = exc.__cause__
+    return None
+
+
+def _is_retryable(exc: Exception) -> bool:
+    message = str(exc).lower()
+    # A short wait can help a per-minute limit, but not an exhausted daily or billing allowance.
+    if any(marker in message for marker in ("perday", "per_day", "per day", "daily quota",
+                                             "insufficient_quota", "billing hard limit", "limit: 0")):
+        return False
+    return is_transient_llm_error(exc)
+
+
 def call_sync_with_retry(fn, max_retries: int = 4, base_delay: float = 8.0, on_retry=None):
     for attempt in range(max_retries + 1):
         try:
             return fn()
         except Exception as exc:
-            if attempt >= max_retries or not is_transient_llm_error(exc):
+            if attempt >= max_retries or not _is_retryable(exc):
                 raise
             delay = min(45.0, base_delay * (attempt + 1))
             if on_retry is not None:
@@ -78,7 +102,7 @@ async def call_async_with_retry(fn, max_retries: int = 4, base_delay: float = 10
         try:
             return await asyncio.to_thread(fn)
         except Exception as exc:
-            if attempt >= max_retries or not is_transient_llm_error(exc):
+            if attempt >= max_retries or not _is_retryable(exc):
                 raise
             delay = min(45.0, base_delay * (attempt + 1))
             if on_retry is not None:
@@ -123,7 +147,7 @@ class LLMClient:
         if not raw_model:
             raise ValueError("An explicit model is required for the selected agent")
         self.model = raw_model.replace("models/", "") if raw_model.startswith("models/") else raw_model
-        self.client = OpenAI(api_key=self.api_key, base_url=base_url)
+        self.client = OpenAI(api_key=self.api_key, base_url=base_url, timeout=90, max_retries=0)
 
     def extract_json(self, system_prompt: str, user_content: str, temperature: float = 0.1) -> dict:
         # AWS Bedrock Converse branch

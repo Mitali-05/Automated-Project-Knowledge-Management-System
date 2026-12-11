@@ -121,6 +121,41 @@ class CheckpointSyncAndRetryTests(unittest.TestCase):
         covered = {"package.json"} | {f"src/mod_{i}.ts" for i in range(8)}
         self.assertFalse(inspection_deficits(tree, covered))
 
+    def test_github_token_pool_rotates_on_rate_limit(self):
+        import os
+        import requests
+        from app.github import auth as gh_auth
+
+        limited = requests.Response()
+        limited.status_code = 403
+        limited.headers["X-RateLimit-Remaining"] = "0"
+        limited._content = b'{"message":"API rate limit exceeded"}'
+
+        ok = Mock(status_code=200)
+        ok.json.return_value = {"sha": "head999", "commit": {"message": "m", "author": {"name": "a"}}}
+
+        gh_auth._branch_cache.clear()
+        with patch.dict(os.environ, {"GITHUB_TOKENS": "tok_a, tok_b"}, clear=False), \
+                patch("app.github.auth.requests.get", side_effect=[limited, ok]) as get:
+            res = gh_auth.github_get("https://api.github.com/repos/u/r")
+        self.assertEqual(res, ok)
+        self.assertEqual(get.call_count, 2)
+
+    def test_public_session_caches_verify_public_for_consecutive_reads(self):
+        import asyncio
+        from app.mcp.public_session import PublicRepositorySession
+
+        session = PublicRepositorySession("qa", "repo")
+        payloads = [
+            {"type": "file", "size": 5, "encoding": "base64", "content": "aGVsbG8="},
+            {"type": "file", "size": 5, "encoding": "base64", "content": "d29ybGQ="},
+        ]
+        with patch.object(session, "verify_public") as verify, \
+                patch.object(session, "_get", side_effect=payloads):
+            asyncio.run(session.call_tool("get_file_contents", {"path": "a.py"}))
+            asyncio.run(session.call_tool("get_file_contents", {"path": "b.py"}))
+        verify.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

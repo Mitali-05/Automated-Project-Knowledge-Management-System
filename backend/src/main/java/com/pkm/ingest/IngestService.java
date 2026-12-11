@@ -79,24 +79,25 @@ public class IngestService {
     public List<PendingRepository> repositories(SyncStatus status) {
         return repoRepository.findAll().stream()
                 .filter(r -> status == null || r.getSyncStatus() == status)
-                .map(r -> {
-                    String checkpointSha = resolveSyncedCommitSha(r);
-                    long itemCount = knowledgeRepository.countByRepositoryId(r.getId());
-                    boolean hasReport = reportRepository.existsById(r.getId());
-                    return new PendingRepository(
-                            r.getId(),
-                            r.getProject().getId(),
-                            r.getProject().getName(),
-                            r.getUrl(),
-                            r.getRepoOwner(),
-                            r.getRepoName(),
-                            r.getSyncStatus().name(),
-                            r.getProject().getOrganization().getGithubInstallationId(),
-                            checkpointSha,
-                            itemCount,
-                            hasReport);
-                })
+                .map(this::repositoryDto)
                 .toList();
+    }
+
+    @Transactional
+    public Optional<PendingRepository> claimRepository() {
+        repoRepository.lockExtractionQueue();
+        return repoRepository.lockNextPending().map(repo -> {
+            updateStatus(repo.getId(), new StatusUpdate("SYNCING", "Worker claimed the queued repository."));
+            return repositoryDto(repo);
+        });
+    }
+
+    private PendingRepository repositoryDto(ProjectRepositoryLink repo) {
+        Project project = repo.getProject();
+        return new PendingRepository(repo.getId(), project.getId(), project.getName(), repo.getUrl(),
+                repo.getRepoOwner(), repo.getRepoName(), repo.getSyncStatus().name(),
+                project.getOrganization().getGithubInstallationId(), resolveSyncedCommitSha(repo),
+                knowledgeRepository.countByRepositoryId(repo.getId()), reportRepository.existsById(repo.getId()));
     }
 
     @Transactional(readOnly = true)

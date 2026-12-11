@@ -60,7 +60,7 @@ app:
     expiration-ms: ${JWT_EXPIRATION_MS:28800000}   # 8 hours
   rate-limit:
     # Max login / signup / join-organization POSTs per client address per minute (then HTTP 429).
-    auth-per-minute: ${AUTH_RATE_LIMIT_PER_MINUTE:10}
+    auth-per-minute: ${AUTH_RATE_LIMIT_PER_MINUTE:60}
   github:
     app-id: ${GITHUB_APP_ID:}
     app-slug: ${GITHUB_APP_SLUG:}
@@ -68,6 +68,7 @@ app:
     client-id: ${GITHUB_APP_CLIENT_ID:}
     client-secret: ${GITHUB_APP_CLIENT_SECRET:}
     token: ${GITHUB_TOKEN:}
+    tokens: ${GITHUB_TOKENS:}
     redirect-uri: ${GITHUB_REDIRECT_URI:}
   ingest:
     service-key: ${INGEST_SERVICE_KEY:}

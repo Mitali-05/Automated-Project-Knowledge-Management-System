@@ -12,6 +12,7 @@ import { useAuth } from '../../context/AuthContext'
 import { useOrgs } from '../../context/OrgContext'
 import { useAsync } from '../../hooks/useAsync'
 import { errorMessage } from '../../lib/format'
+import { isFirstRunPending } from '../../lib/firstRun'
 
 function toggle<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value]
@@ -79,7 +80,9 @@ export default function CreateProjectPage() {
 
   return (
     <PageContainer narrow>
-      <PageHeader title="Create project" subtitle="A project can combine several repositories." />
+      <PageHeader title="Create project" subtitle={user && isFirstRunPending(user.id)
+        ? 'Name your first project and link a public or test GitHub repository below. PRISM will take you to the sync progress screen.'
+        : 'A project can combine several repositories.'} />
       <form onSubmit={onSubmit} className="space-y-6" noValidate>
         {error && <Alert>{error}</Alert>}
 

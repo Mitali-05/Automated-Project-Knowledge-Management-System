@@ -7,6 +7,7 @@ import re
 from pydantic import ValidationError
 
 from app.core.models import AgentExtractionResult
+from app.core.llm_client import call_async_with_retry
 from app.core.comm_logger import log_llm1_error, log_llm1_request, log_llm1_response
 from app.mcp.inspection_contract import DiagramContractError, validate_report_contract
 
@@ -116,7 +117,10 @@ async def validate_or_correct_report(content, llm_client, messages, inspected_fi
                      'If rendered width exceeds 2200 px, shorten labels or arrange stages compactly in TD rows. '
                      'Keep each view compact rather than one long chain. '
                      if visual_bundle else
-                     'For a diagram error, change ONLY the Mermaid field identified by loc below; copy all other JSON values verbatim. ')
+                     'For a diagram error, change ONLY the Mermaid field identified by loc below; copy all other JSON values verbatim. '
+                     if diagram_error else
+                     'Rebuild the JSON object from the draft and inspected evidence. Quote every property name, '
+                     'use strings for Mermaid charts, and omit comments and trailing commas. ')
                     +
                     'Keep at most FOUR distinct participants '
                     '(including the user actor and implicit message endpoints), autonumber, and at most twelve messages. '
@@ -130,8 +134,9 @@ async def validate_or_correct_report(content, llm_client, messages, inspected_fi
             await asyncio.sleep(15)
             if project_id:
                 log_llm1_request(project_id, step + attempt + 1, conversation, llm_client.model, tools_count=0)
-            response = llm_client.client.chat.completions.create(
-                model=llm_client.model, temperature=0.0, messages=conversation)
+            response = await call_async_with_retry(lambda: llm_client.client.chat.completions.create(
+                model=llm_client.model, temperature=0.0, messages=conversation,
+                response_format={"type": "json_object"}))
             message = response.choices[0].message
             if message.tool_calls:
                 raise ValueError('Schema correction unexpectedly requested tools; correction must use existing evidence')

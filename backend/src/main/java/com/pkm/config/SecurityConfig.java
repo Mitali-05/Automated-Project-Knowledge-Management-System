@@ -1,5 +1,6 @@
 package com.pkm.config;
 
+import com.pkm.user.UserRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -27,7 +28,7 @@ public class SecurityConfig {
     @Value("${app.ingest.service-key:}")
     private String ingestServiceKey;
 
-    @Value("${app.rate-limit.auth-per-minute:10}")
+    @Value("${app.rate-limit.auth-per-minute:60}")
     private int authAttemptsPerMinute;
 
     @Bean
@@ -36,9 +37,9 @@ public class SecurityConfig {
     }
 
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http, JwtUtil jwtUtil) throws Exception {
+    public SecurityFilterChain filterChain(HttpSecurity http, JwtUtil jwtUtil, UserRepository users) throws Exception {
         // Filters are created here (not registered as beans) so they run only inside the security chain.
-        JwtAuthFilter jwtAuthFilter = new JwtAuthFilter(jwtUtil);
+        JwtAuthFilter jwtAuthFilter = new JwtAuthFilter(jwtUtil, users);
         ServiceKeyFilter serviceKeyFilter = new ServiceKeyFilter(ingestServiceKey);
         RateLimitFilter rateLimitFilter = new RateLimitFilter(authAttemptsPerMinute);
 

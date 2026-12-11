@@ -32,6 +32,12 @@ public class IngestController {
         return service.repositories(parse(status));
     }
 
+    @PostMapping("/repositories/claim")
+    public ResponseEntity<PendingRepository> claimRepository() {
+        return service.claimRepository().map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.noContent().build());
+    }
+
     /** Stored checkpoint, report, and knowledge metadata for incremental sync. */
     @GetMapping("/repositories/{repositoryId}/context")
     public RepositoryContext context(@PathVariable Long repositoryId) {

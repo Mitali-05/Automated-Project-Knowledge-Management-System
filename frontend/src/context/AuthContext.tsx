@@ -4,6 +4,7 @@ import { tokenStore, UNAUTHORIZED_EVENT } from '../api/client'
 import type { SignupInput, User } from '../api/types'
 import { ApiError } from '../api/client'
 import { errorMessage } from '../lib/format'
+import { startFirstRun } from '../lib/firstRun'
 
 interface AuthContextValue {
   user: User | null
@@ -62,6 +63,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signup = useCallback(async (input: SignupInput) => {
     const res = await authApi.signup(input)
     tokenStore.set(res.token)
+    startFirstRun(res.user.id)
     setInitializationError(null)
     setInitializing(false)
     setUser(res.user)

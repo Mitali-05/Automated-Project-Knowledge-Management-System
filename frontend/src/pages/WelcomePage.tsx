@@ -62,6 +62,20 @@ export default function WelcomePage() {
           <h1 className="text-2xl sm:text-3xl font-bold text-text-primary">Welcome{user ? `, ${user.name.split(' ')[0]}` : ''} 👋</h1>
           <p className="mt-2 max-w-xl text-xs sm:text-sm text-text-secondary">Where will your projects live? You already have a personal workspace, and you can create or join organizations at any time, just like on GitHub.</p>
 
+          {mode === 'choose' && (
+            <Card className="mt-6 border-primary-indigo/30 p-5 sm:p-6">
+              <h2 className="text-lg font-bold">Try your first extraction</h2>
+              <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-text-secondary">
+                <li>Create a project and add one public or test GitHub repository.</li>
+                <li>Watch the sync on Project Overview. Select Sync now if it hasn’t started.</li>
+                <li>Open Knowledge, follow a source link, then try a question in Ask PRISM.</li>
+              </ol>
+              <Button className="mt-4 gap-2" onClick={() => navigate('/app/projects/new', { replace: true })}>
+                Start walkthrough <ArrowRight size={16} aria-hidden />
+              </Button>
+            </Card>
+          )}
+
           {mode === 'choose' ? (
             <div className="mt-6 sm:mt-8 grid gap-4 md:grid-cols-2">
               {options.map((o) => (

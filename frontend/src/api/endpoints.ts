@@ -15,6 +15,7 @@ export const authApi = {
 }
 
 export const userApi = {
+  deleteAccount: (password: string) => http.delete('/api/users/me', { password }),
   updateProfile: (name: string) => http.put<User>('/api/users/me', { name }),
   changePassword: (currentPassword: string, newPassword: string) =>
     http.put<void>('/api/users/me/password', { currentPassword, newPassword }),

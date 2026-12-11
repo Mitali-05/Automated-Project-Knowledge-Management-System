@@ -61,6 +61,17 @@ class ReportOutputTests(unittest.TestCase):
         self.assertEqual(result.project_name, report_fixture().project_name)
         create.assert_not_called()
 
+    def test_malformed_keys_are_retried_in_json_mode(self):
+        report = report_fixture()
+        invalid = report.model_dump_json().replace('"knowledge_items":', 'knowledge_items:', 1)
+        client, create = client_for(report.model_dump_json())
+        with patch('app.mcp.report_output.asyncio.sleep', new_callable=AsyncMock):
+            result = asyncio.run(validate_or_correct_report(invalid, client, [], {'app/main.py'}))
+        self.assertEqual(result.knowledge_items, report.knowledge_items)
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs['response_format'], {'type': 'json_object'})
+        self.assertNotIn('tools', create.call_args.kwargs)
+
     def test_risk_object_requests_schema_correction_without_source_tools(self):
         correct = report_fixture()
         finding = '[Medium] app/main.py: simulated parsing text. Proposed: raise parsing errors.'

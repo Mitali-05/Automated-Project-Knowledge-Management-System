@@ -46,10 +46,10 @@ export default function RegisterPage() {
   return (
     <AuthLayout
       mirrored image="/prism-logo.png" imageAlt="PRISM logo"
-      heading="Your data stays private" text="Projects are visible only to the people you add. PRISM stores extracted knowledge and evidence links, not your source code."
+      heading="Explore your first repository" text="After signing up, create a project and link a public or test GitHub repository. Once it syncs, browse the cited findings or ask PRISM a question."
     >
       <div className="mb-6">
-        <h1 className="text-2xl font-bold text-text-primary">Create your account</h1>
+        <h1 className="text-2xl font-bold text-text-primary">Create a PRISM account</h1>
         <p className="mt-1 text-sm text-text-secondary">
           Already have an account? <Link to="/login" className="font-medium text-primary-indigo transition-colors hover:text-primary-violet">Login</Link>
         </p>

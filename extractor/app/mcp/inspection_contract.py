@@ -19,19 +19,24 @@ class UninspectedEvidenceError(ValueError):
         super().__init__('Evidence cites files not inspected: ' + ', '.join(self.paths))
 
 
-def inspection_deficits(file_tree, inspected):
+def inspection_targets(file_tree):
     paths = {item['path'] for item in (file_tree or []) if item.get('path') and item.get('type') != 'tree'}
-    code = sorted(p for p in paths if PurePosixPath(p).suffix in CODE_SUFFIXES
-                  and not any(part in {'node_modules', 'vendor', '.venv', 'tests', 'test', '__tests__'}
-                              for part in PurePosixPath(p).parts))
+    code = {p for p in paths if PurePosixPath(p).suffix in CODE_SUFFIXES
+            and not any(part in {'node_modules', 'vendor', '.venv', 'tests', 'test', '__tests__'}
+                        for part in PurePosixPath(p).parts)}
+    manifests = {p for p in paths if PurePosixPath(p).name in MANIFESTS}
     required = min(3, len(code)) if len(code) <= 5 else min(8, max(3, len(code) // 2))
+    return code, manifests, required
+
+
+def inspection_deficits(file_tree, inspected):
+    code, manifests, required = inspection_targets(file_tree)
     deficits = []
-    if len(set(code) & inspected) < required:
+    if len(code & inspected) < required:
         deficits.append(f'Read {required} distinct runtime source files before finalizing. '
-                        f'Available unread files: {", ".join(p for p in code if p not in inspected)[:2000]}')
-    manifests = sorted(p for p in paths if PurePosixPath(p).name in MANIFESTS)
-    if manifests and not (set(manifests) & inspected):
-        deficits.append('Read a dependency manifest: ' + ', '.join(manifests[:10]))
+                        f'Available unread files: {", ".join(sorted(code - inspected))[:2000]}')
+    if manifests and not (manifests & inspected):
+        deficits.append('Read a dependency manifest: ' + ', '.join(sorted(manifests)[:10]))
     return deficits
 
 
