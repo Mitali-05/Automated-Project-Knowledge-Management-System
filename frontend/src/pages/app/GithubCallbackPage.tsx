@@ -1,21 +1,30 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { githubApi } from '../../api/endpoints'
 import { PageContainer } from '../../components/layout/PageContainer'
 import { Alert, LoadingState } from '../../components/ui/States'
 import { Button } from '../../components/ui/Button'
 import { useOrgs } from '../../context/OrgContext'
+import { useAuth } from '../../context/AuthContext'
 import { errorMessage } from '../../lib/format'
+import { draftKey } from '../../lib/firstRun'
 
 export default function GithubCallbackPage() {
   const [params] = useSearchParams()
   const navigate = useNavigate()
   const { refresh } = useOrgs()
+  const { user } = useAuth()
   const [error, setError] = useState<string | null>(null)
   const started = useRef(false)
   const [options, setOptions] = useState<Awaited<ReturnType<typeof githubApi.authorizeConnection>> | null>(null)
   const [selected, setSelected] = useState('')
   const [busy, setBusy] = useState(false)
+  const finish = useCallback(async ({ orgId }: { orgId: number }) => {
+    await refresh()
+    let resume = false
+    try { resume = !!user && sessionStorage.getItem(draftKey(user.id, orgId)) !== null } catch { /* storage unavailable */ }
+    navigate(resume ? `/app/projects/new?orgId=${orgId}` : `/app/organizations/${orgId}`, { replace: true })
+  }, [navigate, refresh, user])
 
   useEffect(() => {
     if (started.current) return
@@ -24,10 +33,6 @@ export default function GithubCallbackPage() {
     const state = params.get('state')
     const code = params.get('code')
     window.history.replaceState(window.history.state, '', '/app/github/callback')
-    const finish = async ({ orgId }: { orgId: number }) => {
-      await refresh()
-      navigate(`/app/organizations/${orgId}`, { replace: true })
-    }
     const showError = (err: unknown) => setError(errorMessage(err))
     if (params.has('error')) {
       setError('GitHub authorization was not granted. Start again from your workspace.')
@@ -59,7 +64,7 @@ export default function GithubCallbackPage() {
       return
     }
     githubApi.complete(installationId, state, code).then(finish).catch(showError)
-  }, [params, navigate, refresh])
+  }, [params, finish])
 
   return (
     <PageContainer narrow>
@@ -82,7 +87,7 @@ export default function GithubCallbackPage() {
           <Button disabled={!selected} isLoading={busy} onClick={() => {
             setBusy(true)
             githubApi.selectConnection(options.connectionId, selected)
-              .then(async ({orgId}) => { await refresh(); navigate(`/app/organizations/${orgId}`, {replace:true}) })
+              .then(finish)
               .catch((err:unknown) => {setError(errorMessage(err));setBusy(false)})
           }}>Connect selected installation</Button>
         </> : <>

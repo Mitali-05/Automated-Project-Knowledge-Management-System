@@ -65,13 +65,9 @@ export default function WelcomePage() {
           {mode === 'choose' && (
             <Card className="mt-6 border-primary-indigo/30 p-5 sm:p-6">
               <h2 className="text-lg font-bold">Try your first extraction</h2>
-              <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-text-secondary">
-                <li>Create a project and add one public or test GitHub repository.</li>
-                <li>Watch the sync on Project Overview. Select Sync now if it hasn’t started.</li>
-                <li>Open Knowledge, follow a source link, then try a question in Ask PRISM.</li>
-              </ol>
+              <p className="mt-2 text-sm text-text-secondary">Create a project and extract knowledge from a GitHub repository.</p>
               <Button className="mt-4 gap-2" onClick={() => navigate('/app/projects/new', { replace: true })}>
-                Start walkthrough <ArrowRight size={16} aria-hidden />
+                Extract <ArrowRight size={16} aria-hidden />
               </Button>
             </Card>
           )}
