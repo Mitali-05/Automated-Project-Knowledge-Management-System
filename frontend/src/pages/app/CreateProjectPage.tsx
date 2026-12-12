@@ -26,6 +26,13 @@ function toggle<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value]
 }
 
+function normalizeRepositoryLink(url: string) {
+  const match = /^(?:https?:\/\/github\.com\/|github\.com\/)?([a-z0-9-]+)\/([a-z0-9_.-]+?)\/?$/i.exec(url.trim())
+  if (!match) return null
+  const repo = match[2].replace(/\.git$/i, '')
+  return repo && repo !== '.' && repo !== '..' ? `https://github.com/${match[1]}/${repo}` : null
+}
+
 export default function CreateProjectPage() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -47,6 +54,46 @@ export default function CreateProjectPage() {
   const [error, setError] = useState<string | null>(null)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [verification, setVerification] = useState<{ links: string; error?: string } | null>(null)
+  const pastedUrls = !guided || visibility === 'public' ? urls.filter((url) => url.trim()) : []
+  const pastedKey = JSON.stringify(pastedUrls)
+  const currentVerification = verification?.links === pastedKey ? verification : null
+  const linksVerified = !!currentVerification && !currentVerification.error
+
+  const verifyLinks = async () => {
+    setVerifying(true)
+    setError(null)
+    setVerification(null)
+    try {
+      const links = pastedUrls.map((url) => {
+        const link = normalizeRepositoryLink(url)
+        if (!link) throw new Error('Enter a GitHub repository link such as https://github.com/owner/repo.')
+        return link
+      })
+      await Promise.all([...new Set(links)].map(async (link) => {
+        const path = new URL(link).pathname
+        const response = await fetch(`https://api.github.com/repos${path}`, {
+          credentials: 'omit',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(10000),
+        })
+        if (response.status === 404) throw new Error('This repository could not be verified as public. Paste another public GitHub link, or connect GitHub and select the private repository.')
+        if (!response.ok) throw new Error('GitHub could not verify the link right now. Wait a moment and try Verify again.')
+        const repository = await response.json()
+        if (repository.private !== false || repository.visibility !== 'public') {
+          throw new Error('This repository is not public. Paste another public GitHub link, or connect GitHub and select it.')
+        }
+      }))
+      setVerification({ links: pastedKey })
+    } catch (err) {
+      setVerification({ links: pastedKey, error: err instanceof TypeError || (err instanceof DOMException && err.name === 'TimeoutError')
+        ? 'Could not reach GitHub. Try Verify again.'
+        : errorMessage(err) })
+    } finally {
+      setVerifying(false)
+    }
+  }
 
   const members = useAsync(() => (orgId ? orgApi.get(orgId).then((d) => d.members) : Promise.resolve([])), [orgId])
   const github = useAsync(async () => {
@@ -87,16 +134,8 @@ export default function CreateProjectPage() {
     setError(null)
     setFieldErrors({})
     if (!orgId) return setError('Choose an organization for this project.')
-    const normalized = (guided && visibility === 'private' ? [] : urls).map((url) => url.trim()).filter(Boolean).map((url) => {
-      const match = /^(?:https?:\/\/github\.com\/|github\.com\/)?([a-z0-9-]+)\/([a-z0-9_.-]+?)\/?$/i.exec(url)
-      if (!match) return null
-      const repo = match[2].replace(/\.git$/i, '')
-      return repo && repo !== '.' && repo !== '..' ? `https://github.com/${match[1]}/${repo}` : null
-    })
-    if (normalized.some((url) => url === null)) return setError('Enter a GitHub repository as owner/repo or https://github.com/owner/repo.')
-    if (guided && visibility === 'public' && github.data?.repos.some((repo) =>
-      repo.isPrivate && normalized.some((url) => url?.toLowerCase() === repo.url.toLowerCase())
-    )) return setError('This repository is private. Choose Private and select it from the connected installation.')
+    if (pastedUrls.length && !linksVerified) return setError('Verify the pasted GitHub links before continuing.')
+    const normalized = pastedUrls.map(normalizeRepositoryLink)
     const selectedRepos = guided && visibility === 'public' ? [] : pickedRepos
     const repositoryUrls = [...new Set([...normalized.filter((url): url is string => url !== null), ...selectedRepos])]
     if (guided && !repositoryUrls.length) {
@@ -170,6 +209,11 @@ export default function CreateProjectPage() {
             ))}
             {fieldErrors.repositoryUrls && <p className="text-xs text-danger">{fieldErrors.repositoryUrls}</p>}
             {(!guided || visibility === 'public') && <Button variant="outline" size="sm" onClick={() => setUrls([...urls, ''])} disabled={urls.length >= 20}><Plus size={15} aria-hidden /> Add another repository</Button>}
+            {(!guided || visibility === 'public') && <div className="space-y-2">
+              <Button variant="secondary" onClick={verifyLinks} isLoading={verifying} disabled={!pastedUrls.length || busy}>Verify {pastedUrls.length > 1 ? 'links' : 'link'}</Button>
+              {currentVerification?.error && <Alert>{currentVerification.error}</Alert>}
+              {linksVerified && <p role="status" className="text-sm text-text-secondary">Public GitHub {pastedUrls.length > 1 ? 'links verified' : 'link verified'}.</p>}
+            </div>}
 
             {(!guided || visibility === 'private') && <>
             {github.data?.status.configured && !github.data.status.connected && github.data.status.installUrl && (
@@ -221,7 +265,12 @@ export default function CreateProjectPage() {
         <div className="flex flex-wrap justify-end gap-3">
           {guided && step > 0 && <Button variant="outline" disabled={busy} onClick={() => { setError(null); setStep(step - 1) }}>Back</Button>}
           {guided && step === 1 && <Button variant="ghost" onClick={() => { setDescription(''); next() }}>Skip</Button>}
-          <Button type="submit" isLoading={busy} className={guided ? '' : 'h-11 w-full text-base shadow-lg shadow-primary-indigo/30'}>
+          <Button type="submit" isLoading={busy}
+            disabled={(!guided || step === 2) && (
+              (pastedUrls.length > 0 && (!linksVerified || verifying)) ||
+              (guided && (visibility === 'public' ? !linksVerified : !pickedRepos.length))
+            )}
+            className={guided ? '' : 'h-11 w-full text-base shadow-lg shadow-primary-indigo/30'}>
             {guided ? step === 2 ? 'Extract' : 'Next' : 'Create Project'}
           </Button>
         </div>
